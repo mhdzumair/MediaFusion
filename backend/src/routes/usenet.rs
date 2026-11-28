@@ -36,7 +36,10 @@ use crate::{
         self,
         usenet::{cache, debrider, easynews, nzb_url, nzbdav, nzbget, sabnzbd, torbox},
     },
-    routes::{playback::playback_redirect, playback_dedup},
+    routes::{
+        playback::{playback_redirect, provider_mediaflow_forward},
+        playback_dedup,
+    },
     state::AppState,
 };
 
@@ -257,18 +260,26 @@ async fn handle_provider(
         return playback_redirect(method, error_video_url(state, "stream_not_found.mp4"));
     };
 
-    // 3. Redis cache check, then deduplicate concurrent HEAD/GET resolution.
-    let ck = cache::cache_key(secret_str, provider_name, nzb_guid, season, episode);
-    if let Some(cached) = cache::get(&state.redis, &ck).await {
-        return playback_redirect(method, cached);
-    }
-
-    // 4. Locate provider config in user's profile
+    // 3. Locate provider config in user's profile.
     let all_providers = collect_providers(&user_data);
     let provider_cfg = all_providers
         .iter()
         .find(|p| p.service.eq_ignore_ascii_case(provider_name) && p.enabled)
         .copied();
+    let use_mediaflow = provider_cfg.is_none_or(|provider| provider.use_mediaflow);
+
+    // 4. Redis cache check, then deduplicate concurrent HEAD/GET resolution.
+    let ck = cache::cache_key(
+        secret_str,
+        provider_name,
+        nzb_guid,
+        season,
+        episode,
+        use_mediaflow,
+    );
+    if let Some(cached) = cache::get(&state.redis, &ck).await {
+        return playback_redirect(method, cached);
+    }
 
     // 5. Resolve NZB URL — file-imported NZBs use signed download URLs (Python parity).
     let fallback_url = if stream.nzb_url.is_empty() {
@@ -314,21 +325,7 @@ async fn handle_provider(
         "usenet playback: NZB URL resolved"
     );
 
-    // Build a MediaFlow forward transport when the user has a non-local proxy configured.
-    let forward = user_data.mediaflow_config.as_ref().and_then(|cfg| {
-        let proxy_url = cfg.proxy_url.as_deref()?;
-        let api_password = cfg.api_password.as_deref()?;
-        if crate::providers::torrents::transport::MediaFlowForward::is_local(proxy_url) {
-            None
-        } else {
-            Some(
-                crate::providers::torrents::transport::MediaFlowForward::new(
-                    proxy_url,
-                    api_password,
-                ),
-            )
-        }
-    });
+    let forward = provider_mediaflow_forward(&user_data, use_mediaflow);
     let fwd = forward.as_ref();
 
     match playback_dedup::prepare_resolve(&state.redis, &ck).await {
