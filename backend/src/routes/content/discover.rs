@@ -354,6 +354,77 @@ fn default_source_anilist() -> String {
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
+// TMDB's language parameter localizes metadata. Only Discover supports
+// with_original_language, so check the original language on raw results too.
+fn tmdb_items(data: &Value, media_type: &str, language: Option<&str>) -> Vec<Value> {
+    data["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["media_type"].as_str() != Some("person"))
+        .filter(|item| language.is_none_or(|lang| item["original_language"].as_str() == Some(lang)))
+        .map(|item| {
+            let mut item = item.clone();
+            if item["media_type"].as_str().is_none_or(str::is_empty) {
+                item["media_type"] = json!(media_type);
+            }
+            normalize_tmdb_item(&item)
+        })
+        .collect()
+}
+
+fn list_url(params: &ListQuery, key: &str, today: chrono::NaiveDate) -> reqwest::Url {
+    let mut url = reqwest::Url::parse("https://api.themoviedb.org/3/").unwrap();
+    {
+        let mut path = url.path_segments_mut().unwrap();
+        path.pop_if_empty();
+        if params.language.is_some() {
+            path.push("discover").push(&params.media_type);
+        } else {
+            path.push(&params.media_type).push(&params.kind);
+        }
+    }
+    let mut query = url.query_pairs_mut();
+    query
+        .append_pair("api_key", key)
+        .append_pair("page", &params.page.to_string());
+    if let Some(region) = &params.region {
+        query.append_pair("region", region);
+    }
+    if let Some(lang) = &params.language {
+        query.append_pair("with_original_language", lang);
+        match params.kind.as_str() {
+            "top_rated" => {
+                query
+                    .append_pair("sort_by", "vote_average.desc")
+                    .append_pair("vote_count.gte", "10");
+            }
+            "now_playing" | "upcoming" => {
+                let (start, end) = if params.kind == "upcoming" {
+                    (1, 90)
+                } else {
+                    (-42, 0)
+                };
+                query
+                    .append_pair("with_release_type", "2|3")
+                    .append_pair(
+                        "release_date.gte",
+                        &(today + chrono::Duration::days(start)).to_string(),
+                    )
+                    .append_pair(
+                        "release_date.lte",
+                        &(today + chrono::Duration::days(end)).to_string(),
+                    );
+            }
+            _ => {
+                query.append_pair("sort_by", "popularity.desc");
+            }
+        }
+    }
+    drop(query);
+    url
+}
+
 /// GET /api/v1/discover/trending
 pub async fn discover_trending(
     headers: HeaderMap,
@@ -381,14 +452,10 @@ pub async fn discover_trending(
 
     let media_type = &params.media_type;
     let window = &params.window;
-    let mut url = format!(
+    let url = format!(
         "https://api.themoviedb.org/3/trending/{media_type}/{window}?api_key={api_key}&page={}",
         params.page
     );
-    if let Some(ref lang) = params.language {
-        url.push_str(&format!("&language={lang}"));
-    }
-
     let resp = match state.http.get(&url).send().await {
         Ok(r) => r,
         Err(e) => {
@@ -423,10 +490,7 @@ pub async fn discover_trending(
     };
 
     let kf = { state.keyword_filters.read().unwrap().clone() };
-    let items: Vec<Value> = data["results"]
-        .as_array()
-        .map(|arr| arr.iter().map(normalize_tmdb_item).collect())
-        .unwrap_or_default();
+    let items = tmdb_items(&data, &params.media_type, params.language.as_deref());
     let items = filter_items_by_keyword(&kf, items);
     let page = data["page"].as_u64().unwrap_or(params.page);
     let total_pages = data["total_pages"].as_u64().unwrap_or(1);
@@ -461,20 +525,9 @@ pub async fn discover_list(
         None => return tmdb_key_required_error(),
     };
 
-    let media_type = &params.media_type;
-    let kind = &params.kind;
-    let mut url = format!(
-        "https://api.themoviedb.org/3/{media_type}/{kind}?api_key={api_key}&page={}",
-        params.page
-    );
-    if let Some(ref lang) = params.language {
-        url.push_str(&format!("&language={lang}"));
-    }
-    if let Some(ref region) = params.region {
-        url.push_str(&format!("&region={region}"));
-    }
+    let url = list_url(&params, &api_key, Utc::now().date_naive());
 
-    let resp = match state.http.get(&url).send().await {
+    let resp = match state.http.get(url).send().await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("discover_list: TMDB request failed: {e}");
@@ -507,23 +560,8 @@ pub async fn discover_list(
         }
     };
 
-    // Inject media_type for normalization since list endpoints don't include it in items
-    let mt = media_type.as_str();
     let kf = { state.keyword_filters.read().unwrap().clone() };
-    let items: Vec<Value> = data["results"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .map(|item| {
-                    let mut i = item.clone();
-                    if i.get("media_type").is_none() {
-                        i["media_type"] = json!(mt);
-                    }
-                    normalize_tmdb_item(&i)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let items = tmdb_items(&data, &params.media_type, params.language.as_deref());
     let items = filter_items_by_keyword(&kf, items);
     let page = data["page"].as_u64().unwrap_or(params.page);
     let total_pages = data["total_pages"].as_u64().unwrap_or(1);
@@ -646,7 +684,10 @@ pub async fn discover_provider_feed(
         url.push_str(&format!("&sort_by={sort_by}"));
     }
     if let Some(ref lang) = params.language {
-        url.push_str(&format!("&language={lang}"));
+        url.push_str(&format!(
+            "&with_original_language={}",
+            urlencoding::encode(lang)
+        ));
     }
 
     let resp = match state.http.get(&url).send().await {
@@ -682,22 +723,8 @@ pub async fn discover_provider_feed(
         }
     };
 
-    let mt = media_type.as_str();
     let kf = { state.keyword_filters.read().unwrap().clone() };
-    let items: Vec<Value> = data["results"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .map(|item| {
-                    let mut i = item.clone();
-                    if i.get("media_type").is_none() {
-                        i["media_type"] = json!(mt);
-                    }
-                    normalize_tmdb_item(&i)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let items = tmdb_items(&data, &params.media_type, params.language.as_deref());
     let items = filter_items_by_keyword(&kf, items);
     let page = data["page"].as_u64().unwrap_or(params.page);
     let total_pages = data["total_pages"].as_u64().unwrap_or(1);
@@ -832,7 +859,7 @@ pub async fn discover_search(
     };
 
     let q = match params.query {
-        Some(ref q) if !q.is_empty() => q.clone(),
+        Some(ref q) if !q.trim().is_empty() => urlencoding::encode(q.trim()),
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -854,11 +881,6 @@ pub async fn discover_search(
             params.page
         )
     };
-
-    let mut url = url;
-    if let Some(ref lang) = params.language {
-        url.push_str(&format!("&language={lang}"));
-    }
 
     let resp = match state.http.get(&url).send().await {
         Ok(r) => r,
@@ -893,25 +915,10 @@ pub async fn discover_search(
         }
     };
 
-    let mt = params.media_type.as_str();
     let privileged =
         crate::routes::auth_guard::is_privileged(&headers, &state.config.secret_key_raw);
     let kf = { state.keyword_filters.read().unwrap().clone() };
-    let items: Vec<Value> = data["results"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter(|item| item["media_type"].as_str() != Some("person"))
-                .map(|item| {
-                    let mut i = item.clone();
-                    if i.get("media_type").is_none() || i["media_type"].as_str() == Some("") {
-                        i["media_type"] = json!(mt);
-                    }
-                    normalize_tmdb_item(&i)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let items = tmdb_items(&data, &params.media_type, params.language.as_deref());
     let items = if privileged {
         items
     } else {
@@ -1235,4 +1242,59 @@ pub async fn verify_tmdb_key(
     };
 
     Json(json!({"valid": resp.status().is_success()})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tamil_filters_original_language_even_when_display_titles_are_translated() {
+        let data = json!({"results":[
+            {"id":1,"title":"Tamil film","original_language":"ta","media_type":"movie"},
+            {"id":2,"title":"தமிழ்","original_language":"en","media_type":"movie"},
+            {"id":3,"name":"Series","original_language":"ta","media_type":"tv"},
+            {"id":4,"name":"Actor","media_type":"person","original_language":"ta"},
+            {"id":5,"name":"Unknown"}
+        ]});
+        let items = tmdb_items(&data, "all", Some("ta"));
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["external_id"], "1");
+        assert_eq!(items[1]["media_type"], "series");
+        assert_eq!(tmdb_items(&data, "all", None).len(), 4);
+        assert_eq!(
+            tmdb_items(
+                &json!({"results":[{"id":6,"original_language":"ta"}]}),
+                "tv",
+                Some("ta")
+            )[0]["media_type"],
+            "series"
+        );
+    }
+
+    #[test]
+    fn language_lists_filter_before_pagination_and_keep_region_separate() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        for media_type in ["movie", "tv"] {
+            let mut params = ListQuery {
+                media_type: media_type.into(),
+                language: Some("ta".into()),
+                kind: "popular".into(),
+                page: 2,
+                region: Some("US".into()),
+            };
+            let url = list_url(&params, "test", today);
+            assert_eq!(url.path(), format!("/3/discover/{media_type}"));
+            let q: std::collections::HashMap<_, _> = url.query_pairs().collect();
+            assert_eq!(q["with_original_language"], "ta");
+            assert_eq!(q["page"], "2");
+            assert_eq!(q["region"], "US");
+            assert!(!q.contains_key("language"));
+            params.language = None;
+            assert_eq!(
+                list_url(&params, "test", today).path(),
+                format!("/3/{media_type}/popular")
+            );
+        }
+    }
 }

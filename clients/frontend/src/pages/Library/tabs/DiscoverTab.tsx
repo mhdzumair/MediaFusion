@@ -1,6 +1,6 @@
 import { useState, useRef } from 'react'
-import { useNavigate, useLocation, Link } from 'react-router-dom'
-import { Sparkles, ChevronLeft, ChevronRight, Settings2, Loader2, Search, X } from 'lucide-react'
+import { useNavigate, useLocation, useSearchParams, Link } from 'react-router-dom'
+import { Sparkles, ChevronLeft, ChevronRight, Settings2, Loader2, Search, X, ArrowLeft, LayoutGrid } from 'lucide-react'
 import { useMutation } from '@tanstack/react-query'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -10,7 +10,7 @@ import { Poster } from '@/components/ui/poster'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { useProfiles } from '@/hooks/useProfiles'
 import { useRpdb } from '@/contexts/RpdbContext'
-import { useWatchProviders, useDiscoverSource, type DiscoverSource } from '@/hooks/useDiscover'
+import { useDiscoverSource, type DiscoverSource } from '@/hooks/useDiscover'
 import { userMetadataApi } from '@/lib/api/user-metadata'
 import { metadataApi } from '@/lib/api/metadata'
 import type { DiscoverItem } from '@/lib/api/discover'
@@ -53,6 +53,7 @@ function DiscoverRowPagination({
         variant="ghost"
         size="icon"
         className="h-7 w-7"
+        aria-label="Previous page"
         disabled={page <= 1 || isFetching}
         onClick={() => onPageChange(page - 1)}
       >
@@ -65,6 +66,7 @@ function DiscoverRowPagination({
         variant="ghost"
         size="icon"
         className="h-7 w-7"
+        aria-label="Next page"
         disabled={page >= totalPages || isFetching}
         onClick={() => onPageChange(page + 1)}
       >
@@ -183,9 +185,11 @@ function DiscoverCard({
   const overridePoster = !isInDb ? (poster ?? undefined) : undefined
 
   return (
-    <div
-      className="relative flex-shrink-0 w-[140px] group cursor-pointer select-none"
-      onClick={isLoading ? undefined : onClick}
+    <button
+      type="button"
+      className="relative snap-start min-w-0 w-full group cursor-pointer select-none text-left self-start rounded-lg focus-visible:ring-2 focus-visible:ring-primary"
+      disabled={isLoading}
+      onClick={onClick}
     >
       <div className="relative rounded-lg overflow-hidden">
         <Poster
@@ -213,317 +217,130 @@ function DiscoverCard({
       </div>
       <p className="mt-1.5 text-xs font-medium line-clamp-2 leading-tight">{title}</p>
       {year && <p className="text-[11px] text-muted-foreground">{year}</p>}
-    </div>
+    </button>
   )
 }
 
-// ─── Horizontal Row ─────────────────────────────────────────────────────────
-
-interface DiscoverRowProps {
+interface Section {
+  id: string
   title: string
   source: DiscoverSource
+}
+
+interface DiscoverRowProps extends Section {
+  page: number
+  expanded: boolean
+  onExpand: () => void
+  onPageChange: (page: number) => void
   onImport: (item: DiscoverItem) => void
   loadingKey?: string | null
   rpdbApiKey?: string | null
   onNavigate: (mediaId: number, mediaType: string) => void
 }
 
-function DiscoverRow(props: DiscoverRowProps) {
-  return <DiscoverRowInner key={JSON.stringify(props.source)} {...props} />
-}
-
-function DiscoverRowInner({ title, source, onImport, loadingKey, rpdbApiKey, onNavigate }: DiscoverRowProps) {
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const [page, setPage] = useState(1)
-
-  const query = useDiscoverSource(source, page)
-  const items = query.data?.items ?? []
-  const db_index = query.data?.db_index ?? {}
-  const totalPages = query.data?.total_pages ?? 1
-
-  const scroll = (dir: 'left' | 'right') => {
-    scrollRef.current?.scrollBy({ left: dir === 'right' ? 600 : -600, behavior: 'smooth' })
-  }
-
-  if (query.isLoading) {
-    return (
-      <section className="space-y-2">
-        <h3 className="font-semibold text-sm">{title}</h3>
-        <div className="flex gap-3">
-          {Array.from({ length: 7 }).map((_, i) => (
-            <Skeleton key={i} className="flex-shrink-0 w-[140px] aspect-[2/3] rounded-lg" />
-          ))}
-        </div>
-      </section>
-    )
-  }
-
-  if (!items.length) return null
-
-  return (
-    <section className="space-y-2">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="font-semibold text-sm">{title}</h3>
-        <div className="flex items-center gap-1">
-          <DiscoverRowPagination
-            page={page}
-            totalPages={totalPages}
-            onPageChange={setPage}
-            isFetching={query.isFetching}
-          />
-          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => scroll('left')}>
-            <ChevronLeft className="h-4 w-4" />
-          </Button>
-          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => scroll('right')}>
-            <ChevronRight className="h-4 w-4" />
-          </Button>
-        </div>
-      </div>
-      <div
-        ref={scrollRef}
-        className="flex gap-3 overflow-x-auto pb-2 -mx-1 px-1"
-        style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
-      >
-        {items.map((item, i) => {
-          const key = discoverDbKey(item)
-          const entry = db_index[key]
-          const metaId = entry?.imdb_id || `${item.provider}:${item.external_id}`
-
-          return (
-            <DiscoverCard
-              key={`${key}:${i}`}
-              title={item.title}
-              year={item.year}
-              poster={item.poster}
-              metaId={metaId}
-              catalogType={item.media_type === 'movie' ? 'movie' : 'series'}
-              rpdbApiKey={entry?.imdb_id ? rpdbApiKey : null}
-              isLoading={loadingKey === key}
-              isInDb={!!entry}
-              onClick={() => (entry ? onNavigate(entry.id, item.media_type) : onImport(item))}
-            />
-          )
-        })}
-      </div>
-    </section>
-  )
-}
-
-// ─── MDBList Row ──────────────────────────────────────────────────────────────
-
-interface MDBListRowProps {
-  list: MDBListItem
-  enabled: boolean
-  rpdbApiKey?: string | null
-  onImport: (item: DiscoverItem) => void
-  loadingKey?: string | null
-  onNavigate: (mediaId: number, mediaType: string) => void
-}
-
-function MDBListRow(props: MDBListRowProps) {
-  const catalogType = props.list.ct === 'movie' ? 'movie' : 'series'
-  const sourceKey = `${props.list.i}:${catalogType}:${props.enabled}`
-  return <MDBListRowInner key={sourceKey} {...props} />
-}
-
-function MDBListRowInner({ list, enabled, rpdbApiKey, onImport, loadingKey, onNavigate }: MDBListRowProps) {
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const catalogType = list.ct === 'movie' ? 'movie' : ('series' as const)
-  const [page, setPage] = useState(1)
-  const source: DiscoverSource = { kind: 'mdblist', listId: list.i, catalogType, enabled }
-
-  const query = useDiscoverSource(source, page)
-  const items = query.data?.items ?? []
-  const db_index = query.data?.db_index ?? {}
-  const totalPages = query.data?.total_pages ?? 1
-
-  const scroll = (dir: 'left' | 'right') => {
-    scrollRef.current?.scrollBy({ left: dir === 'right' ? 600 : -600, behavior: 'smooth' })
-  }
-
-  if (query.isLoading) {
-    return (
-      <section className="space-y-2">
-        <h3 className="font-semibold text-sm">{list.t}</h3>
-        <div className="flex gap-3">
-          {Array.from({ length: 7 }).map((_, i) => (
-            <Skeleton key={i} className="flex-shrink-0 w-[140px] aspect-[2/3] rounded-lg" />
-          ))}
-        </div>
-      </section>
-    )
-  }
-
-  if (!items.length) return null
-
-  return (
-    <section className="space-y-2">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <h3 className="font-semibold text-sm">{list.t}</h3>
-          <Badge variant="outline" className="text-[10px] px-1.5 py-0">
-            MDBList
-          </Badge>
-        </div>
-        <div className="flex items-center gap-1">
-          <DiscoverRowPagination
-            page={page}
-            totalPages={totalPages}
-            onPageChange={setPage}
-            isFetching={query.isFetching}
-          />
-          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => scroll('left')}>
-            <ChevronLeft className="h-4 w-4" />
-          </Button>
-          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => scroll('right')}>
-            <ChevronRight className="h-4 w-4" />
-          </Button>
-        </div>
-      </div>
-      <div
-        ref={scrollRef}
-        className="flex gap-3 overflow-x-auto pb-2 -mx-1 px-1"
-        style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
-      >
-        {items.map((item, i) => {
-          const key = discoverDbKey(item)
-          const entry = db_index[key]
-          const metaId = entry?.imdb_id || item.external_id
-          return (
-            <DiscoverCard
-              key={`${key}:${i}`}
-              title={item.title}
-              year={item.year}
-              poster={item.poster}
-              metaId={metaId}
-              catalogType={item.media_type === 'movie' ? 'movie' : 'series'}
-              rpdbApiKey={rpdbApiKey}
-              isLoading={loadingKey === key}
-              isInDb={!!entry}
-              onClick={() => (entry ? onNavigate(entry.id, item.media_type) : onImport(item))}
-            />
-          )
-        })}
-      </div>
-    </section>
-  )
-}
-
-// ─── Search Results ───────────────────────────────────────────────────────────
-
-interface SearchResultsProps {
-  query: string
-  mediaType: 'movie' | 'tv' | 'all'
-  language?: string
-  enabled: boolean
-  onImport: (item: DiscoverItem) => void
-  loadingKey?: string | null
-  rpdbApiKey?: string | null
-  onNavigate: (mediaId: number, mediaType: string) => void
-}
-
-function SearchResults(props: SearchResultsProps) {
-  const sourceKey = JSON.stringify({
-    query: props.query,
-    mediaType: props.mediaType,
-    language: props.language,
-    enabled: props.enabled,
-  })
-  return <SearchResultsInner key={sourceKey} {...props} />
-}
-
-function SearchResultsInner({
-  query,
-  mediaType,
-  language,
-  enabled,
+function DiscoverRow({
+  title,
+  source,
+  page,
+  expanded,
+  onExpand,
+  onPageChange,
   onImport,
   loadingKey,
   rpdbApiKey,
   onNavigate,
-}: SearchResultsProps) {
-  const [page, setPage] = useState(1)
-  const source: DiscoverSource = {
-    kind: 'search',
-    query,
-    mediaType,
-    language,
-    enabled,
+}: DiscoverRowProps) {
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const query = useDiscoverSource(source, page)
+  const items = query.data?.items ?? []
+  const totalPages = Math.min(query.data?.total_pages ?? 1, 500)
+  const scroll = (direction: number) => {
+    const el = scrollRef.current
+    if (el) el.scrollBy({ left: direction * el.clientWidth * 0.9, behavior: 'smooth' })
   }
-
-  const result = useDiscoverSource(source, page)
-  const items = result.data?.items ?? []
-  const db_index = result.data?.db_index ?? {}
-  const totalPages = result.data?.total_pages ?? 1
-
-  if (result.isLoading) {
-    return (
-      <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8 gap-3 pt-2">
-        {Array.from({ length: 16 }).map((_, i) => (
-          <Skeleton key={i} className="w-full aspect-[2/3] rounded-lg" />
-        ))}
-      </div>
-    )
-  }
-
-  if (!items.length) {
-    return (
-      <div className="text-center py-12 text-muted-foreground">
-        <Search className="h-10 w-10 mx-auto mb-3 opacity-30" />
-        <p>No results for &quot;{query}&quot;</p>
-      </div>
-    )
-  }
-
+  const layout = expanded
+    ? 'grid grid-cols-2 min-[380px]:grid-cols-3 sm:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-3 gap-y-5'
+    : 'grid grid-flow-col auto-cols-[120px] sm:auto-cols-[148px] gap-3 overflow-x-auto snap-x pb-2'
+  const pagination = (
+    <DiscoverRowPagination
+      page={page}
+      totalPages={totalPages}
+      onPageChange={onPageChange}
+      isFetching={query.isFetching}
+    />
+  )
   return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8 gap-3">
-        {items.map((item, i) => {
-          const key = discoverDbKey(item)
-          const entry = db_index[key]
-          const metaId = entry?.imdb_id || `${item.provider}:${item.external_id}`
-          return (
-            <DiscoverCard
-              key={`${key}:${i}`}
-              title={item.title}
-              year={item.year}
-              poster={item.poster}
-              metaId={metaId}
-              catalogType={item.media_type === 'movie' ? 'movie' : 'series'}
-              rpdbApiKey={entry?.imdb_id ? rpdbApiKey : null}
-              isLoading={loadingKey === key}
-              isInDb={!!entry}
-              onClick={() => (entry ? onNavigate(entry.id, item.media_type) : onImport(item))}
-            />
-          )
-        })}
+    <section className="min-w-0 space-y-3" aria-label={title}>
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <h3 className="text-base font-semibold tracking-tight">{title}</h3>
+        {expanded
+          ? pagination
+          : items.length > 0 && (
+              <div className="flex items-center gap-1">
+                <Button variant="ghost" size="sm" onClick={onExpand} aria-label={`View all ${title}`}>
+                  <LayoutGrid className="size-4" /> View all
+                </Button>
+                <Button
+                  variant="outline"
+                  size="icon"
+                  className="hidden sm:flex size-8"
+                  aria-label={`Scroll ${title} left`}
+                  onClick={() => scroll(-1)}
+                >
+                  <ChevronLeft />
+                </Button>
+                <Button
+                  variant="outline"
+                  size="icon"
+                  className="hidden sm:flex size-8"
+                  aria-label={`Scroll ${title} right`}
+                  onClick={() => scroll(1)}
+                >
+                  <ChevronRight />
+                </Button>
+              </div>
+            )}
       </div>
-      {totalPages > 1 && (
-        <div className="flex justify-center items-center gap-2 pt-2">
-          <Button
-            variant="outline"
-            size="icon"
-            disabled={page === 1 || result.isFetching}
-            onClick={() => setPage((p) => p - 1)}
-            className="rounded-xl"
-          >
-            <ChevronLeft className="h-4 w-4" />
-          </Button>
-          <span className="px-4 text-sm text-muted-foreground">
-            Page {page} of {totalPages}
-          </span>
-          <Button
-            variant="outline"
-            size="icon"
-            disabled={page >= totalPages || result.isFetching}
-            onClick={() => setPage((p) => p + 1)}
-            className="rounded-xl"
-          >
-            <ChevronRight className="h-4 w-4" />
+      {query.isError ? (
+        <div className="flex items-center gap-3 text-sm text-muted-foreground" role="alert">
+          Could not load this section.
+          <Button variant="outline" size="sm" onClick={() => query.refetch()}>
+            Retry
           </Button>
         </div>
+      ) : !query.isLoading && !items.length ? (
+        <p role="status" className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+          {totalPages > 1
+            ? 'No matches on this page. Try another page or change the filters.'
+            : 'No matches for these filters.'}
+        </p>
+      ) : (
+        <div ref={scrollRef} className={layout}>
+          {query.isLoading &&
+            Array.from({ length: 8 }, (_, i) => <Skeleton key={i} className="aspect-[2/3] w-full rounded-lg" />)}
+          {items.map((item, i) => {
+            const key = discoverDbKey(item)
+            const entry = query.data?.db_index?.[key]
+            const isList = source.kind === 'mdblist'
+            return (
+              <DiscoverCard
+                key={`${key}:${i}`}
+                title={item.title}
+                year={item.year}
+                poster={item.poster}
+                metaId={entry?.imdb_id || (isList ? item.external_id : key)}
+                catalogType={item.media_type === 'movie' ? 'movie' : 'series'}
+                rpdbApiKey={entry?.imdb_id || isList ? rpdbApiKey : null}
+                isLoading={loadingKey === key}
+                isInDb={!!entry}
+                onClick={() => (entry ? onNavigate(entry.id, item.media_type) : onImport(item))}
+              />
+            )
+          })}
+        </div>
       )}
-    </div>
+      {expanded && items.length > 6 && totalPages > 1 && <div className="flex justify-center">{pagination}</div>}
+    </section>
   )
 }
 
@@ -534,7 +351,7 @@ export function DiscoverTab() {
   const location = useLocation()
   const { rpdbApiKey } = useRpdb()
 
-  const { data: profiles } = useProfiles()
+  const { data: profiles, isLoading } = useProfiles()
   const defaultProfile = profiles?.find((p) => p.is_default) ?? profiles?.[0]
   const config = (
     defaultProfile as
@@ -549,26 +366,106 @@ export function DiscoverTab() {
   const hasMdbKey = !!config?.mdb?.ak
   const hasAnySource = hasKey || hasTvdbKey || hasMdbKey || mdbLists.length > 0
 
-  const [region, setRegion] = useState('US')
-  const [mediaFilter, setMediaFilter] = useState<'all' | 'movie' | 'tv'>('all')
-  const [language, setLanguage] = useState(LANG_ANY)
-  const [searchInput, setSearchInput] = useState('')
+  const [params, setParams] = useSearchParams()
+  const resultsRef = useRef<HTMLDivElement>(null)
   const [loadingKey, setLoadingKey] = useState<string | null>(null)
-
-  const debouncedSearch = useDebounce(searchInput, 400)
-  const isSearching = debouncedSearch.trim().length > 0
-
+  const region = REGIONS.find((r) => r.code === params.get('d_region'))?.code ?? 'US'
+  const language = hasKey ? (LANGUAGES.find((l) => l.code === params.get('d_lang'))?.code ?? LANG_ANY) : LANG_ANY
+  const lang = language === LANG_ANY ? undefined : language
+  const type = params.get('d_type')
+  const mediaFilter = type === 'movie' || type === 'tv' ? type : 'all'
+  const searchInput = hasKey ? (params.get('d_q') ?? '') : ''
+  const query = useDebounce(searchInput.trim(), 350)
+  const page = Math.min(500, Math.max(1, Number.parseInt(params.get('d_page') ?? '', 10) || 1))
   const { season, year } = getCurrentSeason()
 
-  const showMovies = mediaFilter !== 'tv'
-  const showSeries = mediaFilter !== 'movie'
-  const showAll = mediaFilter === 'all'
+  const update = (changes: Record<string, string | undefined>, replace = true) => {
+    const next = new URLSearchParams(params)
+    next.set('tab', 'discover')
+    next.delete('d_page')
+    for (const [key, value] of Object.entries(changes)) {
+      if (value) next.set(key, value)
+      else next.delete(key)
+    }
+    setParams(next, { replace })
+  }
 
-  // Per-source enabled flags — each source activates only when its key is present
-  const tmdbEnabled = hasKey
-  const lang = language === LANG_ANY ? undefined : language || undefined
+  const sections: Section[] = []
+  if (hasKey) {
+    if (!lang)
+      sections.push({
+        id: 'trending',
+        title: 'Trending This Week',
+        source: { kind: 'trending', mediaType: mediaFilter, window: 'week' },
+      })
+    for (const mediaType of ['movie', 'tv'] as const) {
+      if (mediaFilter !== 'all' && mediaType !== mediaFilter) continue
+      const label = mediaType === 'movie' ? 'Movies' : 'Series'
+      const list = (listKind: 'popular' | 'top_rated' | 'now_playing' | 'upcoming', title: string) =>
+        sections.push({
+          id: `${mediaType}-${listKind}`,
+          title,
+          source: { kind: 'list', listKind, mediaType, region, language: lang },
+        })
+      list('popular', `Popular ${label}`)
+      list('top_rated', `Top Rated ${label}`)
+      if (mediaType === 'movie') {
+        list('now_playing', 'Now Playing')
+        list('upcoming', 'Upcoming Movies')
+      }
+      sections.push({
+        id: `${mediaType}-netflix`,
+        title: `New on Netflix (${label})`,
+        source: { kind: 'providerFeed', mediaType, region, providerId: 8, language: lang },
+      })
+      if (mediaType === 'movie')
+        sections.push({
+          id: 'movie-prime',
+          title: 'New on Prime Video (Movies)',
+          source: { kind: 'providerFeed', mediaType, region, providerId: 9, language: lang },
+        })
+    }
+  }
 
-  useWatchProviders('movie', region, tmdbEnabled)
+  // These feeds cannot guarantee a title's original language.
+  if (!lang) {
+    if (mediaFilter !== 'movie') {
+      sections.push({ id: 'anime', title: 'Trending Anime', source: { kind: 'anime', animeKind: 'trending' } })
+      sections.push({
+        id: 'season',
+        title: `This Season — ${season.charAt(0).toUpperCase() + season.slice(1)} ${year}`,
+        source: { kind: 'anime', animeKind: 'seasonal', season, year },
+      })
+      if (hasTvdbKey)
+        sections.push({ id: 'tvdb-tv', title: 'Popular Series (TVDB)', source: { kind: 'tvdb', mediaType: 'tv' } })
+    }
+    if (hasTvdbKey && mediaFilter !== 'tv')
+      sections.push({ id: 'tvdb-movie', title: 'Popular Movies (TVDB)', source: { kind: 'tvdb', mediaType: 'movie' } })
+    if (hasMdbKey)
+      for (const list of mdbLists) {
+        const catalogType = list.ct === 'movie' ? 'movie' : 'series'
+        if (mediaFilter !== 'all' && (mediaFilter === 'movie') !== (catalogType === 'movie')) continue
+        sections.push({
+          id: `mdb-${catalogType}-${list.i}`,
+          title: `${list.t} (MDBList)`,
+          source: { kind: 'mdblist', catalogType, listId: list.i },
+        })
+      }
+  }
+  const section = sections.find((s) => s.id === params.get('d_section'))
+  const search: Section | undefined = query
+    ? {
+        id: 'search',
+        title: `Results for “${query}”`,
+        source: { kind: 'search', query, mediaType: mediaFilter, language: lang },
+      }
+    : undefined
+  const focused = search ?? section
+  const showSection = (id?: string) => {
+    update({ d_section: id }, false)
+    resultsRef.current?.scrollIntoView({ block: 'start' })
+  }
+  const hasFilters = searchInput || lang || mediaFilter !== 'all' || region !== 'US' || section
 
   const importMutation = useMutation({
     mutationFn: async (item: DiscoverItem) => {
@@ -588,6 +485,7 @@ export function DiscoverTab() {
     onMutate: (item) => setLoadingKey(discoverDbKey(item)),
     onSettled: () => setLoadingKey(null),
     onSuccess: ({ id, mediaType }) => {
+      saveContentDetailReturnUrl(location.pathname, location.search, 'Discover')
       navigate(`/dashboard/content/${mediaType}/${id}?scraping=1`)
     },
   })
@@ -603,6 +501,8 @@ export function DiscoverTab() {
     rpdbApiKey,
     onNavigate: handleNavigate,
   }
+
+  if (isLoading) return <Skeleton className="h-40 w-full" />
 
   if (!hasAnySource) {
     return (
@@ -625,312 +525,166 @@ export function DiscoverTab() {
 
   return (
     <div className="space-y-6">
-      {/* Filters */}
-      <div className="space-y-2">
-        {/* Search — full width */}
-        <div className="relative">
-          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none" />
-          <Input
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="Search movies, series…"
-            className="pl-8 pr-8"
-          />
-          {searchInput && (
-            <button
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-              onClick={() => setSearchInput('')}
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
-        </div>
-
-        {/* Filter pills — horizontal scroll on mobile */}
-        <div className="flex gap-2 overflow-x-auto pb-1" style={{ scrollbarWidth: 'none' }}>
-          <Select value={mediaFilter} onValueChange={(v) => setMediaFilter(v as typeof mediaFilter)}>
-            <SelectTrigger className="shrink-0 w-[110px]">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All</SelectItem>
-              <SelectItem value="movie">Movies</SelectItem>
-              <SelectItem value="tv">Series</SelectItem>
-            </SelectContent>
-          </Select>
-
-          {hasKey && !isSearching && (
-            <Select value={region} onValueChange={setRegion}>
-              <SelectTrigger className="shrink-0 w-[190px]">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent className="max-h-72">
-                {REGIONS.map((r) => (
-                  <SelectItem key={r.code} value={r.code}>
-                    {r.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-
-          {hasKey && (
-            <Select value={language} onValueChange={setLanguage}>
-              <SelectTrigger className="shrink-0 w-[200px]">
-                <SelectValue placeholder="Any Language" />
-              </SelectTrigger>
-              <SelectContent className="max-h-72">
-                {LANGUAGES.map((l) => (
-                  <SelectItem key={l.code} value={l.code}>
-                    {l.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-        </div>
-      </div>
-
-      {/* Search results */}
-      {isSearching && hasKey ? (
-        <div className="space-y-3">
-          <h3 className="font-semibold text-sm">Search results for &quot;{debouncedSearch}&quot;</h3>
-          <SearchResults
-            query={debouncedSearch}
-            mediaType={mediaFilter === 'tv' ? 'tv' : mediaFilter === 'movie' ? 'movie' : 'all'}
-            language={lang}
-            enabled={tmdbEnabled}
-            {...rowProps}
-          />
-        </div>
-      ) : (
-        <div className="space-y-8">
-          {hasKey && (
-            <>
-              {showAll && (
-                <DiscoverRow
-                  title="Trending This Week"
-                  source={{
-                    kind: 'trending',
-                    mediaType: 'all',
-                    window: 'week',
-                    language: lang,
-                    enabled: tmdbEnabled && showAll && !isSearching,
-                  }}
-                  {...rowProps}
-                />
-              )}
-              {showMovies && !showAll && (
-                <DiscoverRow
-                  title="Trending Movies"
-                  source={{
-                    kind: 'trending',
-                    mediaType: 'movie',
-                    window: 'week',
-                    language: lang,
-                    enabled: tmdbEnabled && showMovies && !showAll && !isSearching,
-                  }}
-                  {...rowProps}
-                />
-              )}
-              {showSeries && !showAll && (
-                <DiscoverRow
-                  title="Trending Series"
-                  source={{
-                    kind: 'trending',
-                    mediaType: 'tv',
-                    window: 'week',
-                    language: lang,
-                    enabled: tmdbEnabled && showSeries && !showAll && !isSearching,
-                  }}
-                  {...rowProps}
-                />
-              )}
-              {showMovies && (
-                <>
-                  <DiscoverRow
-                    title="Now Playing"
-                    source={{
-                      kind: 'list',
-                      listKind: 'now_playing',
-                      mediaType: 'movie',
-                      region,
-                      language: lang,
-                      enabled: tmdbEnabled && showMovies && !isSearching,
-                    }}
-                    {...rowProps}
-                  />
-                  <DiscoverRow
-                    title="Upcoming Movies"
-                    source={{
-                      kind: 'list',
-                      listKind: 'upcoming',
-                      mediaType: 'movie',
-                      region,
-                      language: lang,
-                      enabled: tmdbEnabled && showMovies && !isSearching,
-                    }}
-                    {...rowProps}
-                  />
-                  <DiscoverRow
-                    title="Popular Movies"
-                    source={{
-                      kind: 'list',
-                      listKind: 'popular',
-                      mediaType: 'movie',
-                      region,
-                      language: lang,
-                      enabled: tmdbEnabled && showMovies && !isSearching,
-                    }}
-                    {...rowProps}
-                  />
-                  <DiscoverRow
-                    title="Top Rated Movies"
-                    source={{
-                      kind: 'list',
-                      listKind: 'top_rated',
-                      mediaType: 'movie',
-                      region,
-                      language: lang,
-                      enabled: tmdbEnabled && showMovies && !isSearching,
-                    }}
-                    {...rowProps}
-                  />
-                  <DiscoverRow
-                    title="New on Netflix (Movies)"
-                    source={{
-                      kind: 'providerFeed',
-                      mediaType: 'movie',
-                      providerId: 8,
-                      region,
-                      language: lang,
-                      enabled: tmdbEnabled && showMovies && !isSearching,
-                    }}
-                    {...rowProps}
-                  />
-                  <DiscoverRow
-                    title="New on Prime Video (Movies)"
-                    source={{
-                      kind: 'providerFeed',
-                      mediaType: 'movie',
-                      providerId: 9,
-                      region,
-                      language: lang,
-                      enabled: tmdbEnabled && showMovies && !isSearching,
-                    }}
-                    {...rowProps}
-                  />
-                </>
-              )}
-              {showSeries && (
-                <>
-                  <DiscoverRow
-                    title="Popular Series"
-                    source={{
-                      kind: 'list',
-                      listKind: 'popular',
-                      mediaType: 'tv',
-                      region,
-                      language: lang,
-                      enabled: tmdbEnabled && showSeries && !isSearching,
-                    }}
-                    {...rowProps}
-                  />
-                  <DiscoverRow
-                    title="Top Rated Series"
-                    source={{
-                      kind: 'list',
-                      listKind: 'top_rated',
-                      mediaType: 'tv',
-                      region,
-                      language: lang,
-                      enabled: tmdbEnabled && showSeries && !isSearching,
-                    }}
-                    {...rowProps}
-                  />
-                  <DiscoverRow
-                    title="New on Netflix (Series)"
-                    source={{
-                      kind: 'providerFeed',
-                      mediaType: 'tv',
-                      providerId: 8,
-                      region,
-                      language: lang,
-                      enabled: tmdbEnabled && showSeries && !isSearching,
-                    }}
-                    {...rowProps}
-                  />
-                </>
-              )}
-            </>
-          )}
-
-          {/* Anime rows — no external API key required */}
-          {showSeries && !isSearching && (
-            <>
-              <DiscoverRow
-                title="Trending Anime"
-                source={{
-                  kind: 'anime',
-                  animeKind: 'trending',
-                  source: 'anilist',
-                  enabled: showSeries && !isSearching,
-                }}
-                {...rowProps}
-              />
-              <DiscoverRow
-                title={`This Season — ${season.charAt(0).toUpperCase() + season.slice(1)} ${year}`}
-                source={{
-                  kind: 'anime',
-                  animeKind: 'seasonal',
-                  season,
-                  year,
-                  source: 'anilist',
-                  enabled: showSeries && !isSearching,
-                }}
-                {...rowProps}
-              />
-            </>
-          )}
-
-          {/* TVDB rows — only when user has their own TVDB key */}
-          {hasTvdbKey && (
-            <>
-              {showSeries && (
-                <DiscoverRow
-                  title="Popular Series (TVDB)"
-                  source={{ kind: 'tvdb', mediaType: 'tv', enabled: hasTvdbKey && showSeries && !isSearching }}
-                  {...rowProps}
-                />
-              )}
-              {showMovies && (
-                <DiscoverRow
-                  title="Popular Movies (TVDB)"
-                  source={{ kind: 'tvdb', mediaType: 'movie', enabled: hasTvdbKey && showMovies && !isSearching }}
-                  {...rowProps}
-                />
-              )}
-            </>
-          )}
-
-          {/* MDBList rows — full discover: shows items not yet in DB */}
-          {mdbLists
-            .filter((list) =>
-              mediaFilter === 'movie' ? list.ct === 'movie' : mediaFilter === 'tv' ? list.ct === 'series' : true,
-            )
-            .map((list) => (
-              <MDBListRow
-                key={`${list.ct}:${list.i}`}
-                list={list}
-                enabled={hasMdbKey}
-                rpdbApiKey={rpdbApiKey}
-                onImport={(item) => importMutation.mutate(item)}
-                loadingKey={loadingKey}
-                onNavigate={handleNavigate}
-              />
+      <div className="space-y-3 rounded-xl border bg-card p-3 sm:p-4">
+        <div className="flex flex-wrap items-center justify-between gap-1">
+          <div className="flex rounded-lg bg-muted p-1" role="group" aria-label="Content type">
+            {(
+              [
+                ['all', 'All'],
+                ['movie', 'Movies'],
+                ['tv', 'Series'],
+              ] as const
+            ).map(([value, label]) => (
+              <Button
+                key={value}
+                size="sm"
+                variant={mediaFilter === value ? 'default' : 'ghost'}
+                aria-pressed={mediaFilter === value}
+                onClick={() => update({ d_type: value === 'all' ? undefined : value, d_section: undefined })}
+              >
+                {label}
+              </Button>
             ))}
+          </div>
+          {hasFilters && (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label="Reset filters"
+              onClick={() =>
+                update({
+                  d_type: undefined,
+                  d_lang: undefined,
+                  d_region: undefined,
+                  d_section: undefined,
+                  d_q: undefined,
+                })
+              }
+            >
+              <span className="sm:hidden">Reset</span>
+              <span className="hidden sm:inline">Reset filters</span>
+            </Button>
+          )}
         </div>
-      )}
+        {hasKey && (
+          <div className="relative">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-muted-foreground pointer-events-none" />
+            <Input
+              aria-label="Search titles"
+              value={searchInput}
+              onChange={(e) => update({ d_q: e.target.value, d_section: undefined })}
+              placeholder="Search movies and series…"
+              className="pl-9 pr-10 h-10"
+            />
+            {searchInput && (
+              <button
+                aria-label="Clear search"
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-1"
+                onClick={() => update({ d_q: undefined })}
+              >
+                <X className="size-4" />
+              </button>
+            )}
+          </div>
+        )}
+        <div className="flex flex-wrap gap-3">
+          {hasKey && (
+            <div className="flex-1 min-w-[125px] space-y-1">
+              <span className="text-xs font-medium text-muted-foreground">Original language</span>
+              <Select
+                value={language}
+                onValueChange={(v) =>
+                  update({
+                    d_lang: v === LANG_ANY ? undefined : v,
+                    d_section:
+                      section && ['list', 'providerFeed'].includes(section.source.kind) ? section.id : undefined,
+                  })
+                }
+              >
+                <SelectTrigger aria-label="Original language">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="max-h-72">
+                  {LANGUAGES.map((l) => (
+                    <SelectItem key={l.code} value={l.code}>
+                      {l.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+          {hasKey && !searchInput && (
+            <div className="flex-1 min-w-[125px] space-y-1">
+              <span className="text-xs font-medium text-muted-foreground">Availability region</span>
+              <Select value={region} onValueChange={(v) => update({ d_region: v })}>
+                <SelectTrigger aria-label="Availability region">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="max-h-72">
+                  {REGIONS.map((r) => (
+                    <SelectItem key={r.code} value={r.code}>
+                      {r.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+          {!searchInput && sections.length > 0 && (
+            <div className="flex-[2] min-w-[min(220px,100%)] space-y-1">
+              <span className="text-xs font-medium text-muted-foreground">Collection</span>
+              <Select value={section?.id ?? 'all'} onValueChange={(v) => showSection(v === 'all' ? undefined : v)}>
+                <SelectTrigger aria-label="Collection">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="max-h-80">
+                  <SelectItem value="all">All collections</SelectItem>
+                  {sections.map((s) => (
+                    <SelectItem key={s.id} value={s.id}>
+                      {s.title}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+        </div>
+        {lang && (
+          <p className="text-xs text-muted-foreground">
+            Only TMDB titles originally in {LANGUAGES.find((l) => l.code === lang)?.label} are shown.
+          </p>
+        )}
+      </div>
+      <div ref={resultsRef} className="min-w-0 space-y-8 scroll-mt-20">
+        {section && !search && (
+          <Button variant="outline" size="sm" onClick={() => showSection()}>
+            <ArrowLeft className="size-4" /> All collections
+          </Button>
+        )}
+        {importMutation.isError && (
+          <p role="alert" className="text-sm text-destructive">
+            Could not import this title. Please try again.
+          </p>
+        )}
+        {!focused && !sections.length && (
+          <p role="status">No collections available for this type. Try another filter.</p>
+        )}
+        {(focused ? [focused] : sections).map((row) => (
+          <DiscoverRow
+            key={JSON.stringify([row.id, row.source, focused ? page : 0])}
+            {...row}
+            {...rowProps}
+            page={focused ? page : 1}
+            expanded={!!focused}
+            onExpand={() => showSection(row.id)}
+            onPageChange={(next) => {
+              update({ d_page: String(next) })
+              resultsRef.current?.scrollIntoView({ block: 'start' })
+            }}
+          />
+        ))}
+      </div>
     </div>
   )
 }

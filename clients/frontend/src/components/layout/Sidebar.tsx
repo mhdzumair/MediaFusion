@@ -5,6 +5,7 @@ import {
   LayoutDashboard,
   Settings,
   Library,
+  Sparkles,
   Rss,
   FileInput,
   Database,
@@ -51,7 +52,8 @@ const userNavItems: NavItem[] = [
   { title: 'Dashboard', href: '/dashboard', icon: LayoutDashboard },
   { title: 'Configure', href: '/dashboard/configure', icon: Settings },
   { title: 'Integrations', href: '/dashboard/integrations', icon: LinkIcon },
-  { title: 'Library', href: '/dashboard/library', icon: Library },
+  { title: 'Library', href: '/dashboard/library?tab=browse', icon: Library },
+  { title: 'Discover', href: '/dashboard/library?tab=discover', icon: Sparkles },
   { title: 'Content Import', href: '/dashboard/content-import', icon: FileInput },
   { title: 'Metadata Creator', href: '/dashboard/metadata-creator', icon: FilePlus2 },
   { title: 'IPTV Sources', href: '/dashboard/iptv-sources', icon: Radio, hideWhenImportDisabled: 'iptv' },
@@ -102,6 +104,10 @@ export function Sidebar({ open, onClose }: SidebarProps) {
   const isActive = (href: string) => {
     if (href === '/dashboard') {
       return location.pathname === '/dashboard'
+    }
+    if (href.startsWith('/dashboard/library?')) {
+      const tab = new URLSearchParams(location.search).get('tab') ?? sessionStorage.getItem('library_active_tab')
+      return location.pathname === '/dashboard/library' && href.endsWith('=discover') === (tab === 'discover')
     }
     return location.pathname.startsWith(href)
   }

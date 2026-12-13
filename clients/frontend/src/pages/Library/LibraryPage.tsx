@@ -43,7 +43,7 @@ export function LibraryPage() {
 
   // Strip NSFW view param for non-admins (e.g. moderators with a bookmarked URL)
   useEffect(() => {
-    if (isAdmin) return
+    if (isAdmin || searchParams.get('nsfw') !== 'true') return
     setSearchParams(
       (prev) => {
         if (prev.get('nsfw') !== 'true') return prev
@@ -56,7 +56,7 @@ export function LibraryPage() {
       },
       { replace: true },
     )
-  }, [isAdmin, setSearchParams])
+  }, [isAdmin, searchParams, setSearchParams])
 
   // Get initial tab from URL or session storage
   const urlTab = searchParams.get('tab')
@@ -225,17 +225,27 @@ export function LibraryPage() {
   }
 
   return (
-    <div className="space-y-6 p-6 max-w-screen-xl mx-auto">
+    <div className="space-y-6 sm:p-6 max-w-screen-xl mx-auto">
       {/* Header */}
       <div className="space-y-2 animate-fade-in">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="p-2 rounded-md bg-primary/10 border border-primary/20">
-              <Library className="h-5 w-5 text-primary" />
+              {activeTab === 'discover' ? (
+                <Sparkles className="h-5 w-5 text-primary" />
+              ) : (
+                <Library className="h-5 w-5 text-primary" />
+              )}
             </div>
             <div>
-              <h1 className="font-display text-3xl font-semibold tracking-tight">Library</h1>
-              <p className="text-muted-foreground text-sm">Browse, discover and manage your content collection</p>
+              <h1 className="font-display text-3xl font-semibold tracking-tight">
+                {activeTab === 'discover' ? 'Discover' : 'Library'}
+              </h1>
+              <p className="text-muted-foreground text-sm">
+                {activeTab === 'discover'
+                  ? 'Find movies and series to add to your library'
+                  : 'Browse, discover and manage your content collection'}
+              </p>
             </div>
           </div>
 
@@ -301,7 +311,7 @@ export function LibraryPage() {
             className="flex-1 data-[state=active]:bg-primary data-[state=active]:text-primary-foreground"
           >
             <Sparkles className="h-4 w-4 sm:mr-2" />
-            <span className="hidden sm:inline">Discover</span>
+            <span className="ml-1 sm:ml-0">Discover</span>
           </TabsTrigger>
           <TabsTrigger
             value="library"

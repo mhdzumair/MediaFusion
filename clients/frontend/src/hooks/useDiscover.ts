@@ -91,7 +91,7 @@ async function fetchDiscoverPage(source: DiscoverSource, page: number): Promise<
         media_type: source.mediaType,
         provider_id: source.providerId,
         region: source.region ?? 'US',
-        sort_by: 'primary_release_date.desc',
+        sort_by: source.mediaType === 'tv' ? 'first_air_date.desc' : 'primary_release_date.desc',
         language: source.language,
         page,
       })
