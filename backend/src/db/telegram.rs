@@ -38,7 +38,7 @@ type TgStreamTuple = (
     Option<String>,
     Option<i32>,
 );
-type TgForwardTuple = (i32, i32, UserId, i64, String, i64, DateTime<Utc>);
+type TgForwardTuple = (i32, i32, UserId, i64, String, i32, DateTime<Utc>);
 
 fn tuple_to_stream_row(r: TgStreamTuple) -> TelegramStreamRow {
     TelegramStreamRow {
@@ -61,7 +61,7 @@ fn tuple_to_forward_row(r: TgForwardTuple) -> TelegramUserForwardRow {
         user_id: r.2,
         telegram_user_id: r.3,
         forwarded_chat_id: r.4,
-        forwarded_message_id: r.5,
+        forwarded_message_id: i64::from(r.5),
         created_at: r.6,
     }
 }
@@ -146,12 +146,15 @@ pub async fn create_telegram_user_forward(
     forwarded_chat_id: &str,
     forwarded_message_id: i64,
 ) -> Result<TelegramUserForwardRow, sqlx::Error> {
+    let forwarded_message_id =
+        i32::try_from(forwarded_message_id).map_err(|err| sqlx::Error::Encode(Box::new(err)))?;
     // Try insert; if conflict (race), fall back to SELECT.
     let inserted: Option<TgForwardTuple> = sqlx::query_as(
         r#"
         INSERT INTO telegram_user_forward
-            (telegram_stream_id, user_id, telegram_user_id, forwarded_chat_id, forwarded_message_id)
-        VALUES ($1, $2, $3, $4, $5)
+            (telegram_stream_id, user_id, telegram_user_id, forwarded_chat_id,
+             forwarded_message_id, created_at)
+        VALUES ($1, $2, $3, $4, $5, NOW())
         ON CONFLICT (telegram_stream_id, user_id) DO NOTHING
         RETURNING id, telegram_stream_id, user_id, telegram_user_id,
                   forwarded_chat_id, forwarded_message_id, created_at
