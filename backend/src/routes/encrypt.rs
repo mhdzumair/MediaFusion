@@ -93,11 +93,14 @@ pub async fn handler(
     };
 
     match crypto::encrypt_user_data(&json_str, &state.config.secret_key) {
-        Ok(encrypted) => Json(json!({
-            "status": "success",
-            "encrypted_str": encrypted,
-        }))
-        .into_response(),
+        Ok(encrypted) => (
+            axum::Extension(crate::torrent_privacy_middleware::CredentialBody),
+            Json(json!({
+                "status": "success",
+                "encrypted_str": encrypted,
+            })),
+        )
+            .into_response(),
         Err(e) => {
             tracing::warn!("encrypt_user_data failed: {e}");
             (

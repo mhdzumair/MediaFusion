@@ -398,8 +398,14 @@ async fn ready_playback_from_mylist(
     } else {
         get_mylist(http, token, forward).await?
     };
-    if let Some(torrent) = find_playback_torrent(&mylist, info_hash).filter(|t| torrent_is_ready(t))
-    {
+    // A cached equivalent may omit the requested hash even in alternative_hashes.
+    let selected = match torrent_id {
+        Some(id) => torrent_entries(&mylist)
+            .iter()
+            .find(|entry| entry["id"].as_i64() == Some(id)),
+        None => find_playback_torrent(&mylist, info_hash),
+    };
+    if let Some(torrent) = selected.filter(|t| torrent_is_ready(t)) {
         return build_download_link_from_torrent(
             token, torrent, filename, file_index, season, episode,
         );
@@ -840,7 +846,7 @@ mod tests {
         let (url, files) = super::ready_playback_from_mylist(
             &http,
             "token",
-            "abcdef",
+            "different-requested-hash",
             Some(42),
             Some(&forward),
             None,

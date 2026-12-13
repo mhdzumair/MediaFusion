@@ -48,6 +48,11 @@ pub(crate) fn private_template_context(value: &Value) -> Option<Value> {
 #[derive(Clone, Copy)]
 pub(crate) struct AllowProviderRedirect;
 
+/// Only for handlers producing opaque credentials without stream metadata.
+/// Headers still pass through the normal privacy checks.
+#[derive(Clone, Copy)]
+pub(crate) struct CredentialBody;
+
 static AUTHENTICATED_TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"T-[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+=*\.[a-fA-F0-9]{64}")
         .unwrap()
@@ -534,6 +539,15 @@ async fn private_request(
         }
         response.headers_mut().remove(name);
     }
+    filter_body(response, &state.config.secret_key, &scope, playable_list).await
+}
+
+async fn filter_body(
+    mut response: Response,
+    key: &[u8; 32],
+    scope: &str,
+    playable_list: bool,
+) -> Response {
     let content_type = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -547,6 +561,12 @@ async fn private_request(
         // Never buffer an unbounded SSE stream. Authorized admin streams take
         // the live-role-checked exemption above; non-admin streams fail closed.
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if response.extensions().get::<CredentialBody>().is_some() {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+        return response;
     }
     let is_json = content_type
         .split(';')
@@ -564,7 +584,7 @@ async fn private_request(
         let Ok(text) = std::str::from_utf8(&bytes) else {
             return StatusCode::FORBIDDEN.into_response();
         };
-        if redact_private(text, &state.config.secret_key, None) != text {
+        if redact_private(text, key, None) != text {
             return StatusCode::FORBIDDEN.into_response();
         }
         return Response::from_parts(parts, Body::from(bytes));
@@ -572,7 +592,7 @@ async fn private_request(
     let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    sanitize_with_policy(&mut value, &state.config.secret_key, &scope, playable_list);
+    sanitize_with_policy(&mut value, key, scope, playable_list);
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.remove(header::ETAG);
     parts
@@ -584,6 +604,24 @@ async fn private_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn only_marked_credential_bodies_survive_hash_detection() {
+        let token = format!("D-{}", "A".repeat(64));
+        let body = axum::Json(json!({"encrypted_str": token}));
+        let ordinary = filter_body(body.clone().into_response(), &[9; 32], "api:0", false).await;
+        let marked = (axum::Extension(CredentialBody), body).into_response();
+        let credential = filter_body(marked, &[9; 32], "api:0", false).await;
+        assert_eq!(
+            credential.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        for (response, expected) in [(ordinary, false), (credential, true)] {
+            let bytes = to_bytes(response.into_body(), MAX_JSON).await.unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["encrypted_str"] == token, expected);
+        }
+    }
+
     #[test]
     fn scrubs_secondary_fields_and_wraps_nested_playback_without_losing_selection() {
         let hash = "1f1914a9d7a2163f08c540bae788806bfad2c732";

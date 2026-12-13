@@ -441,7 +441,11 @@ fn premiumize_oauth_error_page(state: Option<&str>, message: &str) -> Response {
 }
 
 fn premiumize_oauth_success_page(state: Option<&str>, token: &str) -> Response {
-    premiumize_oauth_result_page(state, Some(token), None)
+    let mut response = premiumize_oauth_result_page(state, Some(token), None);
+    response
+        .extensions_mut()
+        .insert(crate::torrent_privacy_middleware::CredentialBody);
+    response
 }
 
 /// GET /streaming_provider/premiumize/authorize
@@ -591,4 +595,24 @@ pub async fn premiumize_oauth2_redirect(
 
     let encoded_token = crate::providers::torrents::premiumize::encode_oauth_token(access_token);
     premiumize_oauth_success_page(oauth_state.as_deref(), &encoded_token)
+}
+
+#[cfg(test)]
+mod oauth_tests {
+    use super::*;
+    #[tokio::test]
+    async fn premiumize_success_preserves_hash_like_credentials() {
+        let token = "A".repeat(64);
+        let response = premiumize_oauth_success_page(Some("state"), &token);
+        assert!(
+            response
+                .extensions()
+                .get::<crate::torrent_privacy_middleware::CredentialBody>()
+                .is_some()
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&bytes).unwrap().contains(&token));
+    }
 }

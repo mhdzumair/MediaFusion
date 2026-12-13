@@ -645,7 +645,7 @@ export function MultiContentWizard({
   const stepNumber = currentStep === 'files' ? 1 : currentStep === 'link' ? 2 : 3
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
       {/* Header */}
       <div className="flex-shrink-0 border-b p-4">
         <div className="flex items-center justify-between mb-4">
@@ -677,10 +677,10 @@ export function MultiContentWizard({
       </div>
 
       {/* Content */}
-      <div className="flex-1 min-h-0 overflow-hidden">
+      <div key={currentStep} className="min-h-32 flex-1 overflow-y-auto">
         {/* Step 1: File Overview */}
         {currentStep === 'files' && (
-          <div className="h-full flex flex-col p-4">
+          <div className="p-4">
             <div className="mb-4">
               <h3 className="font-medium">Video Files Found</h3>
               <p className="text-sm text-muted-foreground">
@@ -699,7 +699,7 @@ export function MultiContentWizard({
                 No video files were resolved. Analyze again with file resolution enabled, or upload the .torrent file.
               </p>
             )}
-            <ScrollArea className="flex-1 min-h-0">
+            <div>
               <div className="space-y-2 pr-4">
                 {files.map((file, index) => (
                   <div key={index} className="flex items-center gap-3 p-3 rounded-lg border bg-card">
@@ -712,18 +712,18 @@ export function MultiContentWizard({
                   </div>
                 ))}
               </div>
-            </ScrollArea>
+            </div>
           </div>
         )}
 
         {/* Step 2: Link Files */}
         {currentStep === 'link' && (
-          <div className="h-full flex flex-col p-4">
+          <div className="p-4">
             <div className="mb-4">
               <h3 className="font-medium">Link Files to Metadata</h3>
               <p className="text-sm text-muted-foreground">Search and link each file to its corresponding {metaType}</p>
             </div>
-            <ScrollArea className="flex-1 min-h-0">
+            <div>
               <div className="space-y-3 pr-4">
                 {files.map((file, index) => (
                   <FileCard
@@ -738,18 +738,18 @@ export function MultiContentWizard({
                   />
                 ))}
               </div>
-            </ScrollArea>
+            </div>
           </div>
         )}
 
         {/* Step 3: Review */}
         {currentStep === 'review' && (
-          <div className="h-full flex flex-col p-4">
+          <div className="p-4">
             <div className="mb-4">
               <h3 className="font-medium">Review Import</h3>
               <p className="text-sm text-muted-foreground">Confirm the file-to-metadata mappings before importing</p>
             </div>
-            <ScrollArea className="flex-1 min-h-0">
+            <div>
               <div className="space-y-3 pr-4">
                 {files
                   .filter((f) => f.meta_id)
@@ -831,7 +831,7 @@ export function MultiContentWizard({
                   </div>
                 )}
               </div>
-            </ScrollArea>
+            </div>
           </div>
         )}
       </div>

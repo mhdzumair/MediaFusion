@@ -145,7 +145,16 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
             value
                 .split(';')
                 .next()
-                .filter(|cookie| cookie.starts_with("SID="))
+                .map(str::trim)
+                .filter(|cookie| {
+                    cookie.split_once('=').is_some_and(|(name, value)| {
+                        !value.is_empty()
+                            && (name == "SID"
+                                || name.strip_prefix("QBT_SID_").is_some_and(|port| {
+                                    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                                }))
+                    })
+                })
                 .map(str::to_owned)
         })
 }
@@ -1664,6 +1673,40 @@ mod tests {
         );
         assert_eq!(encode_path_segments("100%25.mkv"), "100%2525.mkv");
         assert_eq!(encode_path_segments("a+b,c;d=e@f.mkv"), "a+b,c;d=e@f.mkv");
+    }
+
+    #[tokio::test]
+    async fn accepts_no_content_login_with_port_scoped_session() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        Mock::given(path("/api/v2/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(204)
+                    .insert_header("Set-Cookie", "QBT_SID_8080=abc; HttpOnly"),
+            )
+            .mount(&server)
+            .await;
+        let cfg = parse_config(&json!({"qur":server.uri(), "wur":"http://dav"})).unwrap();
+        assert_eq!(
+            super::qb_login(&reqwest::Client::new(), &cfg)
+                .await
+                .unwrap(),
+            "QBT_SID_8080=abc"
+        );
+    }
+
+    #[test]
+    fn extract_port_scoped_session() {
+        let mut headers = HeaderMap::new();
+        headers.append(SET_COOKIE, HeaderValue::from_static("QBT_SID_other=no"));
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("QBT_SID_8080=abc==; HttpOnly"),
+        );
+        assert_eq!(
+            session_cookie(&headers).as_deref(),
+            Some("QBT_SID_8080=abc==")
+        );
     }
 
     #[test]
