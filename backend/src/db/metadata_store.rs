@@ -197,6 +197,27 @@ async fn resolve_existing_media(
         }
     }
 
+    // A new IMDb identity may fill a stub but must never overwrite a
+    // different film on the strength of a fuzzy or yearless title match.
+    if meta.external_id("imdb").is_some() {
+        let Some(year) = meta.year else {
+            return Ok(None);
+        };
+        let id: Option<i32> = sqlx::query_scalar(
+            "SELECT min(m.id) FROM media m
+             WHERE m.type = $1 AND lower(m.title) = lower($2) AND m.year = $3
+             AND NOT EXISTS (SELECT 1 FROM media_external_id e
+                             WHERE e.media_id = m.id)
+             AND NOT EXISTS (SELECT 1 FROM ambiguous_imdb_link a WHERE a.media_id = m.id)
+             HAVING count(*) = 1",
+        )
+        .bind(meta.media_type)
+        .bind(&meta.title)
+        .bind(year)
+        .fetch_optional(pool)
+        .await?;
+        return Ok(id.map(MediaId));
+    }
     Ok(find_existing_media(pool, meta.media_type, &meta.title, meta.year).await)
 }
 
@@ -318,7 +339,7 @@ pub async fn store_external_id(pool: &PgPool, media_id: i32, provider: &str, ext
     if let Err(e) = sqlx::query(
         "INSERT INTO media_external_id (media_id, provider, external_id, created_at) \
          VALUES ($1, $2, $3, NOW()) \
-         ON CONFLICT (provider, external_id) DO NOTHING",
+         ON CONFLICT DO NOTHING",
     )
     .bind(media_id)
     .bind(provider)

@@ -130,6 +130,11 @@ pub async fn merge_basics(
         rows_loaded,
     };
 
+    // Reconnect verified titles before allocating new media for unseen IDs.
+    sqlx::query("SELECT restore_verified_imdb_links()")
+        .execute(pool)
+        .await?;
+
     let update_total: i64 = sqlx::query_scalar(
         r#"
         SELECT COUNT(*)::bigint
