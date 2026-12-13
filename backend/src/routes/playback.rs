@@ -26,9 +26,14 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    crypto, db, models::user_data::UserData, parser::episode_detector::is_video_file, providers,
-    providers::torrents::metadata_update::ProviderFile, routes::playback_dedup,
-    services::sync::spawn_playback_scrobble, state::AppState,
+    crypto, db,
+    models::user_data::{StreamingProvider, UserData},
+    parser::episode_detector::is_video_file,
+    providers,
+    providers::torrents::{metadata_update::ProviderFile, transport::MediaFlowForward},
+    routes::playback_dedup,
+    services::sync::spawn_playback_scrobble,
+    state::AppState,
 };
 
 const URL_CACHE_TTL: i64 = 3600;
@@ -461,6 +466,7 @@ async fn resolve(
         season,
         episode,
         filename,
+        provider.use_mediaflow,
     );
     if let Some(cached) =
         try_cached_playback_url(&state, &cache_key, info_hash, season, episode).await
@@ -610,6 +616,21 @@ async fn resolve(
     result
 }
 
+pub(super) fn provider_mediaflow_forward(
+    user_data: &UserData,
+    use_mediaflow: bool,
+) -> Option<MediaFlowForward> {
+    if !use_mediaflow {
+        return None;
+    }
+
+    let config = user_data.mediaflow_config.as_ref()?;
+    let proxy_url = config.proxy_url.as_deref()?;
+    let api_password = config.api_password.as_deref()?;
+    // A local proxy provides no different egress IP for debrid API calls.
+    (!MediaFlowForward::is_local(proxy_url)).then(|| MediaFlowForward::new(proxy_url, api_password))
+}
+
 /// Resolve a stored torrent through a debrid provider using the primary DB
 /// for the initial hash lookup to avoid read-replica replication lag.
 async fn resolve_playback_url(
@@ -618,7 +639,7 @@ async fn resolve_playback_url(
     season: Option<i32>,
     episode: Option<i32>,
     filename: Option<&str>,
-    provider: &crate::models::user_data::StreamingProvider,
+    provider: &StreamingProvider,
     token: &str,
     pikpak_credentials: Option<&(String, String)>,
     pikpak_profile_id: Option<crate::db::ProfileId>,
@@ -632,21 +653,7 @@ async fn resolve_playback_url(
 
     let resolved_filename = filename.or(stream_info.filename.as_deref());
 
-    // Build a MediaFlow forward transport when the user has a non-local proxy configured.
-    // When the proxy URL is loopback/private the addon and MediaFlow share an IP, so
-    // routing debrid API calls through it would not help — use direct calls instead.
-    let forward = user_data.mediaflow_config.as_ref().and_then(|cfg| {
-        let proxy_url = cfg.proxy_url.as_deref()?;
-        let api_password = cfg.api_password.as_deref()?;
-        if providers::torrents::transport::MediaFlowForward::is_local(proxy_url) {
-            None
-        } else {
-            Some(providers::torrents::transport::MediaFlowForward::new(
-                proxy_url,
-                api_password,
-            ))
-        }
-    });
+    let forward = provider_mediaflow_forward(user_data, provider.use_mediaflow);
     let fwd = forward.as_ref();
 
     let http = state.debrid_http_for_provider(&provider.service);
@@ -1115,10 +1122,15 @@ fn playback_cache_key(
     season: Option<i32>,
     episode: Option<i32>,
     filename: Option<&str>,
+    use_mediaflow: bool,
 ) -> String {
     let raw =
         format!("{secret_str}_{provider_name}_{info_hash}_{season:?}_{episode:?}_{filename:?}");
     let mut hasher = Sha256::new();
+    // A profile URL can stay the same when the provider's preference changes.
+    if !use_mediaflow {
+        hasher.update(b"no_mediaflow:");
+    }
     hasher.update(raw.as_bytes());
     let hash = hex_encode(&hasher.finalize());
     format!("playback_url:{hash}")
@@ -1233,6 +1245,34 @@ pub(crate) fn playback_redirect(method: Method, url: String) -> Response {
 mod tests {
     use super::playback_cache_key;
 
+    #[test]
+    fn torbox_can_opt_out_without_disabling_global_mediaflow() {
+        use serde_json::json;
+
+        let mut user_data: super::UserData = serde_json::from_value(json!({
+            "mfc": {"pu": "https://proxy.example.test", "ap": "test-password"}
+        }))
+        .unwrap();
+        let mut provider: super::StreamingProvider =
+            serde_json::from_value(json!({"sv": "torbox", "umf": false})).unwrap();
+        assert!(user_data.has_mediaflow_config());
+        assert!(super::provider_mediaflow_forward(&user_data, provider.use_mediaflow).is_none());
+
+        provider = serde_json::from_value(json!({"sv": "torbox"})).unwrap();
+        assert!(super::provider_mediaflow_forward(&user_data, provider.use_mediaflow).is_some());
+
+        user_data.mediaflow_config.as_mut().unwrap().proxy_url =
+            Some("http://127.0.0.1:8888".into());
+        assert!(super::provider_mediaflow_forward(&user_data, provider.use_mediaflow).is_none());
+    }
+
+    #[test]
+    fn playback_cache_key_varies_by_mediaflow_preference() {
+        let forwarded = playback_cache_key("U-abc", "torbox", "deadbeef", None, None, None, true);
+        let direct = playback_cache_key("U-abc", "torbox", "deadbeef", None, None, None, false);
+        assert_ne!(forwarded, direct);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn qbittorrent_route_budget_allows_downloads_past_ninety_seconds() {
         use serde_json::json;
@@ -1256,16 +1296,23 @@ mod tests {
 
     #[test]
     fn playback_cache_key_varies_by_provider() {
-        let base = playback_cache_key("U-abc", "realdebrid", "deadbeef", None, None, None);
-        let torbox = playback_cache_key("U-abc", "torbox", "deadbeef", None, None, None);
+        let base = playback_cache_key("U-abc", "realdebrid", "deadbeef", None, None, None, true);
+        let torbox = playback_cache_key("U-abc", "torbox", "deadbeef", None, None, None, true);
         assert_ne!(base, torbox);
     }
 
     #[test]
     fn playback_cache_key_varies_by_filename() {
-        let no_name = playback_cache_key("U-abc", "torbox", "deadbeef", None, None, None);
-        let named =
-            playback_cache_key("U-abc", "torbox", "deadbeef", None, None, Some("movie.mkv"));
+        let no_name = playback_cache_key("U-abc", "torbox", "deadbeef", None, None, None, true);
+        let named = playback_cache_key(
+            "U-abc",
+            "torbox",
+            "deadbeef",
+            None,
+            None,
+            Some("movie.mkv"),
+            true,
+        );
         assert_ne!(no_name, named);
     }
 }
