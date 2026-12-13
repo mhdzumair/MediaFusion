@@ -77,20 +77,28 @@ fn parse_config(token: &str) -> StremThruConfig {
 
 // ─── Error mapping ────────────────────────────────────────────────────────────
 
-fn check_stremthru_error(body: &Value) -> Result<(), ProviderError> {
-    if let Some(err) = body.get("error") {
+pub(super) fn check_stremthru_error(body: &Value) -> Result<(), ProviderError> {
+    if let Some(err) = body.get("error").filter(|err| !err.is_null()) {
         let code = err.get("code").and_then(|v| v.as_str()).unwrap_or("");
+        let detail = err
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| err.as_str());
+        if code == "PAYMENT_REQUIRED"
+            || detail.is_some_and(|msg| msg.to_ascii_lowercase().contains("subscription expired"))
+        {
+            return Err(ProviderError::api(
+                detail.unwrap_or("Need to upgrade plan"),
+                "need_premium.mp4",
+            ));
+        }
         let (msg, file) = match code {
             "FORBIDDEN" | "UNAUTHORIZED" => {
                 ("Invalid Token / Permission Denied", "invalid_token.mp4")
             }
-            "PAYMENT_REQUIRED" => ("Need to upgrade plan", "need_premium.mp4"),
             "TOO_MANY_REQUESTS" => ("Too many requests", "too_many_requests.mp4"),
             _ => {
-                let detail = err
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Unknown StremThru error");
+                let detail = detail.unwrap_or("Unknown StremThru error");
                 return Err(ProviderError::api(
                     format!("StremThru error {code}: {detail}"),
                     "api_error.mp4",
@@ -475,4 +483,16 @@ pub async fn check_cached(
     }
 
     cached
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn expired_subscription_without_error_code_requires_premium() {
+        let message = "subscription expired, renew at https://torrin.app";
+        let body = serde_json::json!({"error": {"message": message}});
+        let error = super::check_stremthru_error(&body).unwrap_err();
+        assert_eq!(error.video_file(), "need_premium.mp4");
+        assert_eq!(error.to_string(), message);
+    }
 }

@@ -92,14 +92,7 @@ async fn pm_get(
         req.send().await?
     };
     check_status_code(resp.status())?;
-    let text = resp.text().await?;
-    let body: Value = serde_json::from_str(&text).map_err(|e| {
-        tracing::warn!(
-            "premiumize json decode ({path}): {e} — body: {}",
-            &text[..text.len().min(200)]
-        );
-        e
-    })?;
+    let body: Value = response_json(resp, path).await?;
     check_pm_error(&body)?;
     Ok(body)
 }
@@ -226,6 +219,18 @@ async fn pm_post_multipart(
 }
 
 fn check_status_code(status: reqwest::StatusCode) -> Result<(), ProviderError> {
+    if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+        return Err(ProviderError::api(
+            "Premiumize subscription required",
+            "need_premium.mp4",
+        ));
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(ProviderError::api(
+            "Premiumize rate limit reached",
+            "too_many_requests.mp4",
+        ));
+    }
     if status == 403 || status == 401 {
         return Err(ProviderError::api(
             "Invalid Premiumize token",
@@ -249,17 +254,20 @@ fn check_pm_error(body: &Value) -> Result<(), ProviderError> {
             .get("message")
             .and_then(|v| v.as_str())
             .unwrap_or("Unknown error");
-        // Authentication failures use a dedicated video.
         let msg_lower = msg.to_lowercase();
-        let video = if msg_lower.contains("not logged in")
-            || msg_lower.contains("invalid api key")
-            || msg_lower.contains("invalid apikey")
-            || msg_lower.contains("unauthorized")
-            || msg_lower.contains("authentication")
-        {
-            "invalid_token.mp4"
-        } else {
-            "transfer_error.mp4"
+        let video = match body["code"].as_str() {
+            Some("authentication_failed" | "permission_denied") => "invalid_token.mp4",
+            Some("account_limit_reached" | "service_limit_reached") => "daily_download_limit.mp4",
+            Some("rate_limit_reached") => "too_many_requests.mp4",
+            _ if msg_lower.contains("not logged in")
+                || msg_lower.contains("invalid api key")
+                || msg_lower.contains("invalid apikey")
+                || msg_lower.contains("unauthorized")
+                || msg_lower.contains("authentication") =>
+            {
+                "invalid_token.mp4"
+            }
+            _ => "transfer_error.mp4",
         };
         return Err(ProviderError::api(
             format!("Premiumize API error: {msg}"),
@@ -267,6 +275,16 @@ fn check_pm_error(body: &Value) -> Result<(), ProviderError> {
         ));
     }
     Ok(())
+}
+
+fn can_fall_back_to_transfer(error: &ProviderError) -> bool {
+    !matches!(
+        error.video_file(),
+        "invalid_token.mp4"
+            | "need_premium.mp4"
+            | "daily_download_limit.mp4"
+            | "too_many_requests.mp4"
+    )
 }
 
 // ─── File selection helper ────────────────────────────────────────────────────
@@ -295,23 +313,20 @@ fn select_video_file(
 async fn check_cache(
     http: &reqwest::Client,
     kind: &TokenKind,
-    info_hash: &str,
+    sources: impl IntoIterator<Item = String>,
     forward: Option<&MediaFlowForward>,
-) -> Result<bool, ProviderError> {
-    let body = pm_get(
+) -> Result<Value, ProviderError> {
+    pm_post_form(
         http,
         kind,
         "/cache/check",
-        &[("items[]", info_hash)],
+        sources
+            .into_iter()
+            .map(|source| ("items[]".to_string(), source))
+            .collect(),
         forward,
     )
-    .await?;
-    Ok(body
-        .get("response")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false))
+    .await
 }
 
 async fn direct_download(
@@ -330,6 +345,13 @@ async fn direct_download(
     .await
 }
 
+fn direct_download_link(entry: &Value) -> Option<&str> {
+    ["link", "stream_link"]
+        .into_iter()
+        .filter_map(|key| entry[key].as_str())
+        .find(|link| !link.is_empty())
+}
+
 fn select_from_directdl_content(
     content: &[Value],
     release_name: &str,
@@ -341,11 +363,7 @@ fn select_from_directdl_content(
     let video_entries: Vec<&Value> = content
         .iter()
         .filter(|entry| {
-            let has_link = entry
-                .get("link")
-                .or_else(|| entry.get("stream_link"))
-                .and_then(|v| v.as_str())
-                .is_some_and(|link| !link.is_empty());
+            let has_link = direct_download_link(entry).is_some();
             let is_video = entry
                 .get("path")
                 .and_then(|v| v.as_str())
@@ -372,12 +390,7 @@ fn select_from_directdl_content(
     }
 
     let idx = select_video_file(&files, release_name, filename, file_index, season, episode);
-    let entry = video_entries[idx];
-    entry
-        .get("link")
-        .or_else(|| entry.get("stream_link"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
+    direct_download_link(video_entries[idx]).map(str::to_string)
 }
 
 async fn get_or_create_folder(
@@ -587,10 +600,11 @@ pub async fn get_video_url(
     let release_name = torrent_name.unwrap_or("");
 
     // Check instant availability
-    let cached = match check_cache(http, &kind, info_hash, forward).await {
-        Ok(cached) => cached,
+    let cached = match check_cache(http, &kind, [magnet.clone()], forward).await {
+        Ok(body) => body.pointer("/response/0").and_then(Value::as_bool) == Some(true),
+        Err(error) if !can_fall_back_to_transfer(&error) => return Err(error),
         Err(error) => {
-            tracing::warn!(
+            tracing::debug!(
                 info_hash,
                 error = %error,
                 "Premiumize cache check failed; falling back to transfer"
@@ -613,7 +627,13 @@ pub async fn get_video_url(
                     ) {
                         return Ok(url);
                     }
-                    if !content.is_empty() {
+                    if !content.is_empty()
+                        && content.iter().all(|entry| {
+                            entry["path"]
+                                .as_str()
+                                .is_some_and(|path| !path.is_empty() && !is_video_file(path))
+                        })
+                    {
                         tracing::warn!(
                             info_hash,
                             file_count = content.len(),
@@ -624,13 +644,14 @@ pub async fn get_video_url(
                         ));
                     }
                 }
-                tracing::warn!(
+                tracing::debug!(
                     info_hash,
-                    "Premiumize cache hit returned empty direct-download content; falling back to transfer"
+                    "Premiumize cache hit returned no usable direct-download links; falling back to transfer"
                 );
             }
+            Err(error) if !can_fall_back_to_transfer(&error) => return Err(error),
             Err(error) => {
-                tracing::warn!(
+                tracing::debug!(
                     info_hash,
                     error = %error,
                     "Premiumize direct download failed after cache hit; falling back to transfer"
@@ -844,17 +865,22 @@ pub async fn list_downloaded_torrents(
 
 /// Check which hashes are cached on Premiumize.
 pub async fn check_cached(http: &reqwest::Client, token: &str, hashes: &[String]) -> Vec<String> {
-    // Premiumize returns one boolean per hash in the same order; batch to avoid HTTP 414.
+    // Premiumize returns one boolean per source in request order.
     const CHUNK: usize = 80;
     let kind = decode_token(token);
     let mut cached = Vec::new();
 
     for chunk in hashes.chunks(CHUNK) {
-        let params: Vec<(&str, &str)> = chunk.iter().map(|h| ("items[]", h.as_str())).collect();
-        let body = match pm_get(http, &kind, "/cache/check", &params, None).await {
+        let sources = chunk
+            .iter()
+            .map(|hash| format!("magnet:?xt=urn:btih:{hash}"));
+        let body = match check_cache(http, &kind, sources, None).await {
             Ok(v) => v,
             Err(e) => {
                 e.log("premiumize cache/check");
+                if !can_fall_back_to_transfer(&e) {
+                    break;
+                }
                 continue;
             }
         };
@@ -881,6 +907,47 @@ mod tests {
     use serde_json::json;
 
     use super::{TokenKind, decode_token, encode_oauth_token, select_from_directdl_content};
+
+    #[tokio::test]
+    async fn cache_check_posts_magnet_and_stops_on_invalid_credentials() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_string, method, path, query_param},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/proxy/forward"))
+            .and(query_param("d", format!("{}/cache/check", super::BASE_URL)))
+            .and(body_string(
+                "items%5B%5D=magnet%3A%3Fxt%3Durn%3Abtih%3Aabcdef",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "error", "code": "authentication_failed", "message": "Invalid credentials"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let forward = super::MediaFlowForward::new(&server.uri(), "test-password");
+        let error = super::get_video_url(
+            &reqwest::Client::new(),
+            &encode_oauth_token("token"),
+            "abcdef",
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&forward),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.video_file(), "invalid_token.mp4");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
 
     #[test]
     fn oauth_token_storage_format_round_trips() {

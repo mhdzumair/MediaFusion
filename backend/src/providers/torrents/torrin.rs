@@ -62,13 +62,28 @@ async fn add_and_status(
         .send()
         .await?;
 
+    let status = resp.status();
     let body = response_json(resp, "torrin add magnet").await?;
-    Ok(body
-        .get("data")
+    stremthru::check_stremthru_error(&body)?;
+    if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+        return Err(ProviderError::api(
+            "Torrin subscription required",
+            "need_premium.mp4",
+        ));
+    }
+    if !status.is_success() {
+        return Err(ProviderError::api(
+            format!("Torrin HTTP {status}"),
+            "api_error.mp4",
+        ));
+    }
+    body.get("data")
         .and_then(|d| d.get("status"))
         .and_then(|s| s.as_str())
-        .unwrap_or_default()
-        .to_string())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            ProviderError::api("Torrin did not return a download status", "api_error.mp4")
+        })
 }
 
 #[allow(clippy::too_many_arguments)]

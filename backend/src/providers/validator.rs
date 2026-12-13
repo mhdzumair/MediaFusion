@@ -72,17 +72,8 @@ async fn validate_one(
                 Some(t) => t,
                 None => return ValidationResult::error("TorBox token is missing"),
             };
-            match http
-                .get("https://api.torbox.app/v1/api/user/me")
-                .bearer_auth(token)
-                .send()
-                .await
-            {
-                Ok(r) if r.status().is_success() => ValidationResult::success(),
-                Ok(r) => ValidationResult::error(format!(
-                    "Failed to validate TorBox credentials (HTTP {})",
-                    r.status()
-                )),
+            match super::torrents::torbox::validate_credentials(http, token).await {
+                Ok(()) => ValidationResult::success(),
                 Err(e) => {
                     ValidationResult::error(format!("Failed to validate TorBox credentials: {e}"))
                 }

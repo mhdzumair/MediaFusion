@@ -42,7 +42,7 @@ fn select_video_file(
 
 fn map_torbox_error(error_code: &str) -> Option<(&'static str, &'static str)> {
     Some(match error_code {
-        "BAD_TOKEN" | "AUTH_ERROR" => ("Invalid Torbox token", "invalid_token.mp4"),
+        "BAD_TOKEN" | "AUTH_ERROR" | "NO_AUTH" => ("Invalid TorBox token", "invalid_token.mp4"),
         "DOWNLOAD_TOO_LARGE" => ("Download size too large", "not_enough_space.mp4"),
         "ACTIVE_LIMIT" | "MONTHLY_LIMIT" => ("Download limit exceeded", "daily_download_limit.mp4"),
         "PLAN_RESTRICTED_FEATURE" => ("Need premium TorBox account", "need_premium.mp4"),
@@ -93,14 +93,23 @@ async fn tb_get(
     url: &str,
     forward: Option<&MediaFlowForward>,
 ) -> Result<Value, ProviderError> {
+    let body = tb_get_body(http, token, url, forward).await?;
+    check_torbox_error(&body)?;
+    Ok(body)
+}
+
+async fn tb_get_body(
+    http: &reqwest::Client,
+    token: &str,
+    url: &str,
+    forward: Option<&MediaFlowForward>,
+) -> Result<Value, ProviderError> {
     let resp = if let Some(fwd) = forward {
         fwd.get(http, url, token).await?
     } else {
         http.get(url).bearer_auth(token).send().await?
     };
-    let body: Value = response_json(resp, "tb_get").await?;
-    check_torbox_error(&body)?;
-    Ok(body)
+    response_json(resp, "tb_get").await
 }
 
 async fn tb_post_form(
@@ -140,13 +149,37 @@ async fn tb_post_json(
 
 // ─── TorBox API operations ────────────────────────────────────────────────────
 
+pub async fn validate_credentials(
+    http: &reqwest::Client,
+    token: &str,
+) -> Result<(), ProviderError> {
+    let resp = http
+        .get(format!("{BASE_URL}/user/me"))
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?;
+    let body = response_json(resp, "torbox user/me").await?;
+    check_torbox_error(&body)
+}
+
 async fn get_mylist(
     http: &reqwest::Client,
     token: &str,
+    torrent_id: Option<i64>,
     forward: Option<&MediaFlowForward>,
 ) -> Result<Value, ProviderError> {
-    let url = format!("{BASE_URL}/torrents/mylist?bypass_cache=true");
-    tb_get(http, token, &url, forward).await
+    let url = match torrent_id {
+        Some(id) => format!("{BASE_URL}/torrents/mylist?id={id}&bypass_cache=true"),
+        None => format!("{BASE_URL}/torrents/mylist?bypass_cache=true"),
+    };
+    let body = tb_get_body(http, token, &url, forward).await?;
+    // TorBox uses ITEM_NOT_FOUND when the account or the requested ID has no entries.
+    if body["error"].as_str() == Some("ITEM_NOT_FOUND") {
+        return Ok(Value::Null);
+    }
+    check_torbox_error(&body)?;
+    Ok(body)
 }
 
 fn torrent_entries(list: &Value) -> &[Value] {
@@ -387,17 +420,7 @@ async fn ready_playback_from_mylist(
 ) -> Result<(String, Vec<ProviderFile>), ProviderError> {
     // A create response identifies the new torrent: avoid fetching an entire
     // account's file lists just to resolve this one item.
-    let mylist = if let Some(id) = torrent_id {
-        tb_get(
-            http,
-            token,
-            &format!("{BASE_URL}/torrents/mylist?id={id}&bypass_cache=true"),
-            forward,
-        )
-        .await?
-    } else {
-        get_mylist(http, token, forward).await?
-    };
+    let mylist = get_mylist(http, token, torrent_id, forward).await?;
     // A cached equivalent may omit the requested hash even in alternative_hashes.
     let selected = match torrent_id {
         Some(id) => torrent_entries(&mylist)
@@ -444,7 +467,7 @@ pub async fn get_video_url(
     );
 
     // Check if torrent already exists and is ready
-    let mylist = get_mylist(http, token, forward).await?;
+    let mylist = get_mylist(http, token, None, forward).await?;
     if let Some(torrent) = find_playback_torrent(&mylist, info_hash) {
         if torrent_is_ready(torrent) {
             return build_download_link_from_torrent(
@@ -517,7 +540,7 @@ pub async fn list_downloaded_torrents(
     http: &reqwest::Client,
     token: &str,
 ) -> Result<Vec<crate::providers::torrents::realdebrid::DownloadedTorrent>, ProviderError> {
-    let list = get_mylist(http, token, None).await?;
+    let list = get_mylist(http, token, None, None).await?;
     let arr = list
         .get("data")
         .and_then(|v| v.as_array())
@@ -556,7 +579,7 @@ pub async fn delete_torrent_by_hash(
     token: &str,
     info_hash: &str,
 ) -> Result<bool, ProviderError> {
-    let mylist = get_mylist(http, token, None).await?;
+    let mylist = get_mylist(http, token, None, None).await?;
     match torrent_entries(&mylist)
         .iter()
         .find(|torrent| matches_primary_hash(torrent, info_hash))
@@ -575,7 +598,7 @@ pub async fn delete_torrent_by_hash(
 
 /// Delete ALL torrents from the user's TorBox account.
 pub async fn delete_all_torrents(http: &reqwest::Client, token: &str) -> Result<(), ProviderError> {
-    let mylist = get_mylist(http, token, None).await?;
+    let mylist = get_mylist(http, token, None, None).await?;
     let torrents = mylist
         .get("data")
         .and_then(|d| d.as_array())
@@ -724,6 +747,73 @@ async fn check_cached_at(
 #[cfg(test)]
 mod tests {
     use super::request_download_link;
+
+    #[tokio::test]
+    async fn empty_library_allows_playback_to_submit_torrent() {
+        use serde_json::json;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path, query_param},
+        };
+
+        let server = MockServer::start().await;
+        for (method_name, endpoint, status, body) in [
+            (
+                "GET",
+                "/torrents/mylist?bypass_cache=true",
+                404,
+                json!({
+                    "success": false, "error": "ITEM_NOT_FOUND", "detail": "No torrents found for this user."
+                }),
+            ),
+            (
+                "GET",
+                "/queued/getqueued?type=torrent&bypass_cache=true",
+                200,
+                json!({"data": []}),
+            ),
+            (
+                "POST",
+                "/torrents/createtorrent",
+                200,
+                json!({"success": true, "data": {"torrent_id": 42}}),
+            ),
+        ] {
+            Mock::given(method(method_name))
+                .and(path("/proxy/forward"))
+                .and(query_param("d", format!("{}{endpoint}", super::BASE_URL)))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let forward = super::MediaFlowForward::new(&server.uri(), "test-password");
+        let error = super::get_video_url(
+            &reqwest::Client::new(),
+            "token",
+            "abcdef",
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&forward),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.video_file(), "torrent_not_downloaded.mp4");
+    }
+
+    #[test]
+    fn no_auth_is_an_invalid_token_error() {
+        let error = super::check_torbox_error(&serde_json::json!({
+            "success": false, "error": "NO_AUTH"
+        }))
+        .unwrap_err();
+        assert_eq!(error.video_file(), "invalid_token.mp4");
+    }
 
     fn ready_torrent() -> serde_json::Value {
         serde_json::json!({
