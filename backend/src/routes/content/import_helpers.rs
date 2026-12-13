@@ -1093,10 +1093,7 @@ fn should_replace_episode_title(
         .get_or_init(|| regex::Regex::new(&format!(r"(?i)^Episode\s+{episode_number}$")).unwrap());
     let ep_generic_re =
         EP_GENERIC_RE.get_or_init(|| regex::Regex::new(r"(?i)^Episode\s+\d+$").unwrap());
-    if ep_num_re.is_match(cleaned_current) || ep_generic_re.is_match(cleaned_current) {
-        return true;
-    }
-    false
+    ep_num_re.is_match(cleaned_current) || ep_generic_re.is_match(cleaned_current)
 }
 
 /// Extract an ISO `YYYY-MM-DD` date from a torrent/file name. Supports

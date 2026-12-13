@@ -49,10 +49,7 @@ fn validate_stream_core(
     {
         return false;
     }
-    if media_type == "series" && files.is_empty() {
-        return false;
-    }
-    true
+    media_type != "series" || !files.is_empty()
 }
 
 fn validate_scraped_stream(stream: &ScrapedStream, meta: &SearchMeta, media_type: &str) -> bool {
@@ -104,10 +101,7 @@ fn validate_telegram_stream(
     {
         return false;
     }
-    if media_type == "series" && stream.season.is_none() {
-        return false;
-    }
-    true
+    media_type != "series" || stream.season.is_some()
 }
 
 pub(crate) struct FanOutOpts {

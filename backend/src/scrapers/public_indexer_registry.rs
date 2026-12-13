@@ -734,10 +734,7 @@ pub fn get_indexers_for_media(
                 return false;
             }
             // Skip CF indexers when TRAWL is unavailable (worker-only)
-            if def.solve_cloudflare && !trawl_available {
-                return false;
-            }
-            true
+            !def.solve_cloudflare || trawl_available
         })
         .collect();
     // Stable sort: non-CF first, CF (TRAWL) last.
