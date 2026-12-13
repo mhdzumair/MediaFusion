@@ -58,6 +58,7 @@ pub static LANGUAGES_FILTERS: &[Option<&str>] = &[
     Some("Latino"),
     Some("French"),
     Some("Spanish"),
+    Some("Catalan"),
     Some("Portuguese"),
     Some("Italian"),
     Some("German"),

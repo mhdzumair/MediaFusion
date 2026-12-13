@@ -54,6 +54,7 @@ These 4 variables must be set before MediaFusion will start:
 | Variable | Default | Description |
 |---|---|---|
 | `POSTGRES_URI` | **required** | Primary read-write PostgreSQL connection string. |
+| `POSTGRES_LISTEN_URI` | `POSTGRES_URI` | Worker notification connection. With transaction pooling, use a direct connection to the primary or a session-pooled endpoint for the same database. |
 | `POSTGRES_READ_URI` | — | Optional read-replica URI. Read queries route here when set. |
 | `REDIS_URL` | `redis://127.0.0.1:6379` | Redis connection URL for cache, task queue, and rate limiting. |
 

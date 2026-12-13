@@ -179,3 +179,19 @@ uv run locust -f perf/locustfile.py --headless -u 30 -r 5 -t 15m \
   --host http://localhost:8000 \
   --html perf/results/soak-$(date +%Y%m%d).html
 ```
+
+## Diagnosing empty torrent results
+
+To trace a request that reaches the stream pipeline, set
+`RUST_LOG=info,mediafusion_api::routes::stream=debug,mediafusion_api::scrapers::orchestrator=debug`
+on the API. Follow the media ID, season and episode through these events.
+
+| Event | What to check |
+| --- | --- |
+| `stream media lookup` | A zero media ID with no related IDs means lookup found no matching record. Check whether live search was enabled. |
+| `torrent indexer matching` | Compare the number of scrapers and candidates with the number matched. A cached response or a live search cooldown can skip this step. |
+| `torrent discovery` | Compare stored results with newly persisted live results. |
+| `torrent provider cache results` | Check the number of positive cache hits for each provider. Zero hits alone cannot distinguish an unavailable provider from uncached content. |
+| `torrent candidate filtering` | Compare counts before and after preferences. A torrent can pair with multiple providers. Zero eligible pairs can reflect provider settings, private tracker restrictions or cached-only mode. |
+
+These counters describe intermediate results. Sorting, limits and formatting can still change the final count. When sharing diagnostics, omit credentials, installation URLs and raw request headers.

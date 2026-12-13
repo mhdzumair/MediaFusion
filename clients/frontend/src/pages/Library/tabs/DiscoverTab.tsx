@@ -78,6 +78,7 @@ const LANGUAGES = [
   { code: LANG_ANY, label: 'Any Language' },
   { code: 'en', label: 'English' },
   { code: 'es', label: 'Spanish' },
+  { code: 'ca', label: 'Catalan' },
   { code: 'fr', label: 'French' },
   { code: 'de', label: 'German' },
   { code: 'ja', label: 'Japanese' },

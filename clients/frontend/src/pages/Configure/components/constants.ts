@@ -209,6 +209,7 @@ export const LANGUAGES: (string | null)[] = [
   'Latino',
   'French',
   'Spanish',
+  'Catalan',
   'Portuguese',
   'Italian',
   'German',

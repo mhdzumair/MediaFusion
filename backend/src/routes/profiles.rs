@@ -584,6 +584,53 @@ pub fn split_config(config: &Value, key: &[u8; 32]) -> (Value, Option<String>) {
     (clean, encrypted)
 }
 
+fn service_name(provider: &Value) -> Option<&str> {
+    ["sv", "service", "svc"]
+        .iter()
+        .find_map(|key| provider.get(key)?.as_str())
+}
+
+// A provider can move when another account is removed or priorities change.
+// Prefer its original secret index when available, then an unambiguous service/name.
+fn saved_provider<'a>(provider: &Value, existing: &'a [Value]) -> Option<&'a Value> {
+    let service = service_name(provider)?;
+    let same_service = |entry: &&Value| service_name(entry) == Some(service);
+    if let Some(index) = provider.get("_index").and_then(Value::as_u64)
+        && let Some(original) = existing
+            .get(usize::try_from(index).ok()?)
+            .filter(same_service)
+    {
+        return Some(original);
+    }
+    let mut candidates = existing.iter().filter(same_service);
+    let first = candidates.next()?;
+    if candidates.next().is_none() {
+        return Some(first);
+    }
+    let name = provider
+        .get("n")
+        .or_else(|| provider.get("name"))?
+        .as_str()?;
+    let mut named = existing.iter().filter(same_service).filter(|entry| {
+        entry
+            .get("n")
+            .or_else(|| entry.get("name"))
+            .and_then(Value::as_str)
+            == Some(name)
+    });
+    let matched = named.next()?;
+    named.next().is_none().then_some(matched)
+}
+
+fn contains_mask(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s == MASK,
+        Value::Array(values) => values.iter().any(contains_mask),
+        Value::Object(fields) => fields.values().any(contains_mask),
+        _ => false,
+    }
+}
+
 /// When updating, restore masked values from the existing full config.
 /// If a field in new_config contains the MASK sentinel, replace with value from existing_full.
 fn restore_masked(new_config: &mut Value, existing_full: &Value) {
@@ -591,7 +638,16 @@ fn restore_masked(new_config: &mut Value, existing_full: &Value) {
         (Value::Object(new_map), Value::Object(existing_map)) => {
             for (k, new_v) in new_map.iter_mut() {
                 if let Some(existing_v) = existing_map.get(k) {
-                    if new_v.as_str() == Some(MASK) {
+                    if matches!(k.as_str(), "sps" | "streaming_providers")
+                        && let (Some(updated), Some(existing)) =
+                            (new_v.as_array_mut(), existing_v.as_array())
+                    {
+                        for provider in updated {
+                            if let Some(original) = saved_provider(provider, existing) {
+                                restore_masked(provider, original);
+                            }
+                        }
+                    } else if new_v.as_str() == Some(MASK) {
                         *new_v = existing_v.clone();
                     } else {
                         restore_masked(new_v, existing_v);
@@ -1054,6 +1110,14 @@ pub async fn update_profile(
         let existing_full = get_full_config(&profile, &state.config.secret_key);
         let mut new_cfg = new_cfg;
         restore_masked(&mut new_cfg, &existing_full);
+        if ["sps", "streaming_providers"]
+            .iter()
+            .any(|key| new_cfg.get(key).is_some_and(contains_mask))
+        {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+                "detail": "Could not match saved credentials to a provider. Re-enter the credentials for the changed accounts."
+            }))).into_response();
+        }
         new_cfg
     } else {
         get_full_config(&profile, &state.config.secret_key)
@@ -1493,6 +1557,32 @@ mod tests {
     use serde_json::json;
 
     use super::build_streaming_providers_summary;
+
+    #[test]
+    fn masked_tokens_follow_providers_across_reordering_and_removal() {
+        let full = json!({"sps":[
+            {"sv":"realdebrid","tk":"rd"},
+            {"sv":"torbox","n":"home","tk":"home-token"},
+            {"sv":"torbox","n":"travel","tk":"travel-token"}
+        ]});
+        let mut edit = super::mask_config(full.clone());
+        edit["sps"].as_array_mut().unwrap().swap(0, 2);
+        edit["sps"].as_array_mut().unwrap().remove(1);
+        edit["sps"][1]["tk"] = json!("new-rd");
+        super::restore_masked(&mut edit, &full);
+        assert_eq!(edit["sps"][0]["tk"], "travel-token");
+        assert_eq!(edit["sps"][1]["tk"], "new-rd");
+    }
+
+    #[test]
+    fn ambiguous_accounts_never_borrow_another_providers_token() {
+        let full = json!({"sps":[{"sv":"torbox","tk":"first"},{"sv":"torbox","tk":"second"}]});
+        let mut edit =
+            json!({"sps":[{"sv":"torbox","tk":super::MASK},{"sv":"realdebrid","tk":super::MASK}]});
+        super::restore_masked(&mut edit, &full);
+        assert!(super::contains_mask(&edit["sps"][0]));
+        assert!(super::contains_mask(&edit["sps"][1]));
+    }
 
     #[test]
     fn sparse_backfilled_secrets_restore_to_the_correct_provider() {

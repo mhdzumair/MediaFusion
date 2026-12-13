@@ -7,6 +7,7 @@ MediaFusion uses PostgreSQL as the primary database and Redis for caching, task 
 | Variable | Default | Description |
 |---|---|---|
 | `POSTGRES_URI` | **required** | Primary read-write connection string |
+| `POSTGRES_LISTEN_URI` | `POSTGRES_URI` | Worker notification connection. With transaction pooling, use a direct connection to the primary or a session-pooled endpoint for the same database. |
 | `POSTGRES_READ_URI` | `None` | Optional read-replica URI. If set, read queries route here. |
 | `POSTGRES_USE_PGBOUNCER` | `false` | Set `true` when `POSTGRES_URI` points at PgBouncer in transaction mode |
 | `DB_MAX_CONNECTIONS` | `50` | Total SQLAlchemy connection budget per instance |

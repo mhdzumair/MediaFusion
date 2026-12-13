@@ -71,6 +71,7 @@ static LANG_TABLE: &[(&str, &str)] = &[
     ("ar", "Arabic"),
     ("pt", "Portuguese"),
     ("es", "Spanish"),
+    ("ca", "Catalan"),
     ("fr", "French"),
     ("de", "German"),
     ("it", "Italian"),
@@ -523,6 +524,22 @@ mod tests {
                 "fr".to_string()
             }));
         }
+    }
+
+    #[test]
+    fn catalan_tags_preserve_other_languages() {
+        for tag in ["Catalan", "CATALÀ", "Catalán"] {
+            let raw = format!("Example.2024.1080p.{tag}.Spanish.mkv");
+            let parsed = parse(&raw, true);
+            assert!(parsed.languages.contains(&"Catalan".to_string()));
+            assert!(parsed.languages.contains(&"Spanish".to_string()));
+            assert!(parse(&raw, false).languages.contains(&"ca".to_string()));
+        }
+        assert!(
+            !parse("Example.2024.CA.mkv", true)
+                .languages
+                .contains(&"Catalan".to_string())
+        );
     }
 
     #[test]

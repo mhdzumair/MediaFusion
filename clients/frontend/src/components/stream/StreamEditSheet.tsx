@@ -45,6 +45,7 @@ const LANGUAGE_OPTIONS = [
   'Latino',
   'French',
   'Spanish',
+  'Catalan',
   'Portuguese',
   'Italian',
   'German',

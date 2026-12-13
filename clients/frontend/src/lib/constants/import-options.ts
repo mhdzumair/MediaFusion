@@ -101,6 +101,7 @@ export const LANGUAGE_OPTIONS = [
   { value: 'Latino', label: 'Latino' },
   { value: 'French', label: 'French' },
   { value: 'Spanish', label: 'Spanish' },
+  { value: 'Catalan', label: 'Catalan' },
   { value: 'Portuguese', label: 'Portuguese' },
   { value: 'Italian', label: 'Italian' },
   { value: 'German', label: 'German' },

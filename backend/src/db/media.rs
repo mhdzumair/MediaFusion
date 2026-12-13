@@ -99,6 +99,32 @@ pub async fn load_aka_titles(pool: &PgPool, media_id: MediaId) -> Vec<String> {
         })
 }
 
+/// Limit extra requests to identified anime/donghua. Prefer romanized and
+/// native names over arbitrary localized synonyms.
+pub async fn anime_search_titles(pool: &PgPool, media_id: MediaId) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT title FROM (
+            SELECT original_title AS title, 1 AS priority FROM media WHERE id = $1
+            UNION ALL
+            SELECT title, CASE language_code WHEN 'romaji' THEN 0 WHEN 'native' THEN 2 ELSE 3 END
+            FROM aka_title WHERE media_id = $1
+         ) names
+         WHERE title IS NOT NULL AND (
+             EXISTS (SELECT 1 FROM media_external_id WHERE media_id = $1
+                     AND provider IN ('anilist','mal','kitsu','anidb'))
+             OR EXISTS (SELECT 1 FROM aka_title WHERE media_id = $1 AND language_code = 'romaji')
+         )
+         ORDER BY priority, title LIMIT 12",
+    )
+    .bind(media_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| {
+        warn!("anime_search_titles media_id={media_id}: {e}");
+        vec![]
+    })
+}
+
 /// Fetch title, year, and imdb_id for a known media_id.
 /// Returns None if the row doesn't exist.
 pub async fn get_media_meta(

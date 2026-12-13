@@ -6,6 +6,8 @@ pub struct AppConfig {
     /// Raw secret key string (used for HMAC-SHA256 manifest cache keys).
     pub secret_key_raw: String,
     pub postgres_uri: String,
+    /// Direct primary or session-pooled endpoint for LISTEN/NOTIFY.
+    pub postgres_listen_uri: Option<String>,
     pub postgres_ro_uri: Option<String>,
     /// Max connections for the read-write pool (`DB_POOL_SIZE`, default 10).
     /// Two pools exist (rw + ro), so the DB sees up to `db_pool_size + db_pool_size_ro` total.
@@ -434,6 +436,10 @@ impl AppConfig {
                     "postgresql://mediafusion:mediafusion@127.0.0.1:5432/mediafusion".into()
                 })
                 .replace("postgresql+asyncpg://", "postgresql://"),
+            postgres_listen_uri: env("POSTGRES_LISTEN_URI")
+                .ok()
+                .map(|s| s.trim().replace("postgresql+asyncpg://", "postgresql://"))
+                .filter(|s| !s.is_empty()),
             postgres_ro_uri: env("POSTGRES_READ_URI")
                 .ok()
                 .filter(|s| !s.is_empty())

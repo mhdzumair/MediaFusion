@@ -69,7 +69,14 @@ impl QueueRunner {
         // Use a dedicated standalone connection for LISTEN/NOTIFY so it is never
         // returned to the shared pool (which would cause NotificationResponse errors
         // on unrelated query connections).
-        let mut listener = match PgListener::connect(&self.state.config.postgres_uri).await {
+        // A standalone client still shares server connections behind a
+        // transaction pooler. LISTEN needs session affinity on the primary.
+        let config = &self.state.config;
+        let uri = config
+            .postgres_listen_uri
+            .as_deref()
+            .unwrap_or(&config.postgres_uri);
+        let mut listener = match PgListener::connect(uri).await {
             Ok(l) => l,
             Err(e) => {
                 error!(queue = self.queue, "PgListener connect failed: {e}");

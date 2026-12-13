@@ -623,6 +623,7 @@ pub async fn resolve(
     };
     let language_sorting = p.user_data.language_sorting_list();
 
+    let before_filters = p.all_torrents.len();
     apply_content_filters_to_pipeline(&mut p, season, episode, allow_public_usenet, &kf);
 
     // Build refs for formatting (borrowing from pipeline)
@@ -729,6 +730,17 @@ pub async fn resolve(
         })
         .collect();
 
+    tracing::debug!(
+        media_id = p.media_id.0,
+        season,
+        episode,
+        before_filters,
+        after_preferences = p.all_torrents.len(),
+        providers = torrent_providers_refs.len(),
+        eligible_pairs = torrent_pairs.len(),
+        p2p = p.show_p2p,
+        "torrent candidate filtering"
+    );
     let tpl = p.user_data.stream_template.as_ref();
 
     // ── MIXED type grouping: unified sort across all types before formatting ─────
@@ -1317,6 +1329,14 @@ async fn build_pipeline(
         );
     }
 
+    tracing::debug!(
+        media_id = media_id.0,
+        season,
+        episode,
+        related = related_ids.len(),
+        live_search = user_data.live_search_streams,
+        "stream media lookup"
+    );
     if state.config.background_search_enabled && media_id != db::MediaId(0) {
         let item_key = match (media_type, season, episode) {
             ("series", Some(s), Some(e)) => {
@@ -1345,6 +1365,12 @@ async fn build_pipeline(
                 .await;
 
         if blocked {
+            tracing::debug!(
+                media_id = media_id.0,
+                season,
+                episode,
+                "stream lookup restricted by instance filters"
+            );
             let torrent_providers: Vec<crate::models::user_data::StreamingProvider> = user_data
                 .streaming_providers
                 .iter()
@@ -1564,6 +1590,7 @@ async fn build_pipeline(
     );
 
     // 7. Live scrape
+    let stored_torrents = all_torrents.len();
     let mut live_usenet_raw: Vec<crate::scrapers::ScrapedUsenetStream> = Vec::new();
     if user_data.live_search_streams
         && let Ok(Some(meta)) = db::get_media_meta(&state.pool, media_id, imdb_id).await
@@ -1580,6 +1607,14 @@ async fn build_pipeline(
         }
     }
 
+    tracing::debug!(
+        media_id = media_id.0,
+        season,
+        episode,
+        stored_torrents,
+        live_torrents = all_torrents.len() - stored_torrents,
+        "torrent discovery"
+    );
     // Build all_hashes after live scrape (complete set)
     let all_hashes: Vec<String> = all_torrents
         .iter()
@@ -1636,6 +1671,11 @@ async fn build_pipeline(
                         }
                     }
                 }
+                tracing::debug!(media_id = media_id.0, season, episode,
+                    service = %provider_service, candidates = hashes.len(),
+                    cached = cached.values().filter(|hit| **hit).count(),
+                    "torrent provider cache results"
+                );
                 cached
             }
         });

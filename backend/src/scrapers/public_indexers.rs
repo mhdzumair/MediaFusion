@@ -18,11 +18,12 @@ use crate::{
         episode_detector::{detect_episode, is_video_file},
     },
     scrapers::{
-        ScrapedStream, SearchMeta, StreamFile, fetcher,
+        ScrapedStream, StreamFile, fetcher,
         prowlarr::build_series_files,
         public_indexer_registry::{HandlerType, IndexerDef, get_indexers_for_media},
         rss::parse_rss_xml,
         source_health::{self, HealthGateConfig},
+        title_queries::IndexerTitles,
         torrent_metadata,
     },
     state::KeywordFilterCache,
@@ -55,7 +56,7 @@ const SCRAPE_BUDGET: Duration = Duration::from_secs(25);
 #[allow(clippy::too_many_arguments)]
 pub async fn scrape(
     client: &Client,
-    meta: &SearchMeta,
+    meta: &IndexerTitles,
     media_type: &str,
     season: Option<i32>,
     episode: Option<i32>,
@@ -165,7 +166,7 @@ pub async fn scrape(
 async fn scrape_indexer(
     client: &Client,
     indexer: &'static IndexerDef,
-    meta: &SearchMeta,
+    meta: &IndexerTitles,
     media_type: &str,
     season: Option<i32>,
     episode: Option<i32>,
@@ -210,12 +211,12 @@ async fn scrape_indexer(
 // ─── Query builder ────────────────────────────────────────────────────────────
 
 fn build_queries(
-    meta: &SearchMeta,
+    meta: &IndexerTitles,
     media_type: &str,
     season: Option<i32>,
     episode: Option<i32>,
 ) -> Vec<String> {
-    if media_type == "series" {
+    let mut queries = if media_type == "series" {
         match (season, episode) {
             (Some(s), Some(e)) => vec![
                 format!("{} S{s:02}E{e:02}", meta.title),
@@ -233,7 +234,9 @@ fn build_queries(
         }
         qs.push(meta.title.clone());
         qs
-    }
+    };
+    queries.extend(meta.aliases.iter().cloned());
+    queries
 }
 
 // ─── Knaben JSON API handler ─────────────────────────────────────────────────
@@ -241,7 +244,7 @@ fn build_queries(
 async fn scrape_knaben(
     client: &Client,
     indexer: &IndexerDef,
-    meta: &SearchMeta,
+    meta: &IndexerTitles,
     media_type: &str,
     season: Option<i32>,
     episode: Option<i32>,
@@ -317,8 +320,7 @@ async fn scrape_knaben(
             }
 
             let (name, parsed) = parser::parse_magnet_stream(magnet, title);
-            let ratio =
-                parser::similarity_ratio(parsed.title.as_deref().unwrap_or(&name), &meta.title);
+            let ratio = meta.similarity(parsed.title.as_deref().unwrap_or(&name));
             if ratio < sim_min {
                 continue;
             }
@@ -369,7 +371,7 @@ async fn scrape_knaben(
 async fn scrape_rss(
     client: &Client,
     indexer: &IndexerDef,
-    meta: &SearchMeta,
+    meta: &IndexerTitles,
     media_type: &str,
     season: Option<i32>,
     episode: Option<i32>,
@@ -443,10 +445,7 @@ async fn scrape_rss(
             ];
             let (stream_name, parsed) =
                 parser::parse_stream_name_from_sources(&magnet_sources, &title);
-            let ratio = parser::similarity_ratio(
-                parsed.title.as_deref().unwrap_or(&stream_name),
-                &meta.title,
-            );
+            let ratio = meta.similarity(parsed.title.as_deref().unwrap_or(&stream_name));
             if ratio < sim_min {
                 continue;
             }
@@ -489,7 +488,7 @@ async fn scrape_rss(
 async fn scrape_subsplease(
     client: &Client,
     indexer: &IndexerDef,
-    meta: &SearchMeta,
+    meta: &IndexerTitles,
     season: Option<i32>,
     episode: Option<i32>,
 ) -> (Vec<ScrapedStream>, bool) {
@@ -532,7 +531,7 @@ async fn scrape_subsplease(
             Some(s) if !s.is_empty() => s.to_string(),
             _ => continue,
         };
-        let sim = parser::similarity_ratio(&show_name, &meta.title);
+        let sim = meta.similarity(&show_name);
         if sim < SERIES_SIMILARITY_MIN {
             continue;
         }
@@ -634,7 +633,7 @@ fn extract_row_data(doc: &Html, indexer: &IndexerDef) -> Vec<RowData> {
 async fn scrape_html(
     client: &Client,
     indexer: &'static IndexerDef,
-    meta: &SearchMeta,
+    meta: &IndexerTitles,
     media_type: &str,
     season: Option<i32>,
     episode: Option<i32>,
@@ -736,7 +735,7 @@ async fn scrape_html(
 async fn process_row_data(
     client: &Client,
     indexer: &IndexerDef,
-    meta: &SearchMeta,
+    meta: &IndexerTitles,
     media_type: &str,
     season: Option<i32>,
     episode: Option<i32>,
@@ -754,10 +753,7 @@ async fn process_row_data(
     // Reject obviously unrelated rows before following detail or metainfo links.
     // This also keeps LimeTorrents metadata inspection bounded to plausible hits.
     let row_parsed = parser::parse_title(&row_title);
-    let row_ratio = parser::similarity_ratio(
-        row_parsed.title.as_deref().unwrap_or(&row_title),
-        &meta.title,
-    );
+    let row_ratio = meta.similarity(row_parsed.title.as_deref().unwrap_or(&row_title));
     if row_ratio < sim_min {
         return None;
     }
@@ -846,8 +842,7 @@ async fn process_row_data(
     };
 
     let (stream_name, parsed) = parser::parse_magnet_stream(&magnet_url, &row_title);
-    let ratio =
-        parser::similarity_ratio(parsed.title.as_deref().unwrap_or(&stream_name), &meta.title);
+    let ratio = meta.similarity(parsed.title.as_deref().unwrap_or(&stream_name));
     if ratio < sim_min {
         return None;
     }
@@ -1036,4 +1031,22 @@ fn parse_size_bytes(s: &str) -> Option<i64> {
         _ => return None,
     };
     Some((val * mult) as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_queries_include_stored_aliases_after_primary_queries() {
+        let titles = IndexerTitles {
+            title: "To Be Hero X".into(),
+            year: Some(2025),
+            aliases: vec!["Tu Bian Yingxiong X".into()],
+        };
+        let queries = build_queries(&titles, "series", Some(1), Some(3));
+        assert_eq!(queries.first().unwrap(), "To Be Hero X S01E03");
+        assert_eq!(queries.last().unwrap(), "Tu Bian Yingxiong X");
+        assert_eq!(titles.similarity("Tu Bian Yingxiong X"), 100);
+    }
 }

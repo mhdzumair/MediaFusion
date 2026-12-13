@@ -26,6 +26,7 @@ fn validate_stream_core(
     parsed: &crate::parser::ParsedTitle,
     files: &[crate::scrapers::StreamFile],
     raw_name: &str,
+    aliases: &[String],
     meta: &SearchMeta,
     media_type: &str,
 ) -> bool {
@@ -40,7 +41,7 @@ fn validate_stream_core(
     {
         return false;
     }
-    if parser::similarity_ratio(parsed_title, &meta.title) < sim_min {
+    if parser::max_similarity_ratio(parsed_title, &meta.title, aliases) < sim_min {
         return false;
     }
     if media_type == "movie"
@@ -52,11 +53,17 @@ fn validate_stream_core(
     media_type != "series" || !files.is_empty()
 }
 
-fn validate_scraped_stream(stream: &ScrapedStream, meta: &SearchMeta, media_type: &str) -> bool {
+fn validate_scraped_stream(
+    stream: &ScrapedStream,
+    aliases: &[String],
+    meta: &SearchMeta,
+    media_type: &str,
+) -> bool {
     validate_stream_core(
         &stream.parsed,
         &stream.files,
         &stream.name,
+        aliases,
         meta,
         media_type,
     )
@@ -71,6 +78,7 @@ fn validate_usenet_stream(
         &stream.parsed,
         &stream.files,
         &stream.name,
+        &[],
         meta,
         media_type,
     )
@@ -136,16 +144,20 @@ fn background_fan_out_opts(cfg: &crate::config::AppConfig) -> FanOutOpts {
 }
 
 fn build_title_queries(
-    meta: &SearchMeta,
+    meta: &title_queries::IndexerTitles,
     media_type: &str,
     season: Option<i32>,
     episode: Option<i32>,
 ) -> Vec<String> {
-    match (media_type, season, episode) {
+    let mut queries = match (media_type, season, episode) {
         ("series", Some(s), Some(e)) => title_queries::series_title_queries(&meta.title, s, e),
         ("movie", _, _) => title_queries::movie_title_queries(&meta.title, meta.year),
         _ => Vec::new(),
+    };
+    if !queries.is_empty() {
+        queries.extend(meta.aliases.iter().cloned());
     }
+    queries
 }
 
 /// Run torrent + usenet live scrapers for the given media item.
@@ -238,7 +250,6 @@ async fn run_torrent_scrape(
     let mut seen = std::collections::HashSet::new();
     let deduped: Vec<ScrapedStream> = results
         .into_iter()
-        .filter(|s| validate_scraped_stream(s, meta, media_type))
         .filter(|s| seen.insert(s.info_hash.clone()))
         .collect();
 
@@ -322,7 +333,6 @@ pub async fn run_forced(
     let mut seen = std::collections::HashSet::new();
     let deduped: Vec<ScrapedStream> = results
         .into_iter()
-        .filter(|s| validate_scraped_stream(s, meta, media_type))
         .filter(|s| seen.insert(s.info_hash.clone()))
         .collect();
 
@@ -574,7 +584,6 @@ pub async fn run_background(
     let mut seen = std::collections::HashSet::new();
     let deduped: Vec<ScrapedStream> = results
         .into_iter()
-        .filter(|s| validate_scraped_stream(s, meta, media_type))
         .filter(|s| seen.insert(s.info_hash.clone()))
         .collect();
 
@@ -744,8 +753,16 @@ async fn fan_out_with_opts(
         is_scrape_stale(&last_scraped, scraper_id, ttl, now, opts.bypass_ttl)
     };
 
+    let public_search = cfg.is_scrap_from_public_indexers
+        && is_stale("public_indexers", cfg.public_indexers_search_ttl);
+    let aliases = if public_search || opts.title_search {
+        crate::db::media::anime_search_titles(&state.pool_ro, meta.media_id).await
+    } else {
+        Vec::new()
+    };
+    let titles = Arc::new(title_queries::IndexerTitles::new(&meta, aliases));
     let title_queries = if opts.title_search {
-        build_title_queries(&meta, media_type, season, episode)
+        build_title_queries(&titles, media_type, season, episode)
     } else {
         Vec::new()
     };
@@ -1010,11 +1027,9 @@ async fn fan_out_with_opts(
     }
 
     // ── Public torrent indexers (multi-site, optional TRAWL) ────────────────
-    if cfg.is_scrap_from_public_indexers
-        && is_stale("public_indexers", cfg.public_indexers_search_ttl)
-    {
+    if public_search {
         let http = http.clone();
-        let meta = meta.clone();
+        let titles = titles.clone();
         let mt = media_type.to_string();
         // CF bypass (TRAWL) must NOT run during live API requests — it launches
         // Chromium sessions and causes severe CPU/latency spikes. Background workers
@@ -1028,7 +1043,7 @@ async fn fan_out_with_opts(
             let t = std::time::Instant::now();
             let streams = public_indexers::scrape(
                 &http,
-                &meta,
+                &titles,
                 &mt,
                 season,
                 episode,
@@ -1084,12 +1099,72 @@ async fn fan_out_with_opts(
     // Record scrape timestamps for all scrapers that ran.
     record_scrape_timestamps(redis, &spawned_scrapers, &cache_key, now).await;
 
+    let candidates = all.len();
+    all.retain(|s| validate_scraped_stream(s, &titles.aliases, &meta, media_type));
+    tracing::debug!(
+        media_id = meta.media_id.0,
+        season,
+        episode,
+        candidates,
+        scrapers = spawned_scrapers.len(),
+        matched = all.len(),
+        "torrent indexer matching"
+    );
     all
 }
 
 #[cfg(test)]
 mod regional_identity_tests {
     use super::*;
+
+    #[test]
+    fn original_titles_are_queried_and_validated_with_the_same_constraints() {
+        let meta = SearchMeta {
+            media_id: crate::db::MediaId(1),
+            imdb_id: None,
+            title: "To Be Hero X".into(),
+            year: Some(2025),
+        };
+        let titles = title_queries::IndexerTitles::new(
+            &meta,
+            [
+                "to be hero x",
+                " Tu Bian Yingxiong X ",
+                "TU BIAN YINGXIONG X",
+                "凸变英雄X",
+                "Extra",
+            ]
+            .map(String::from)
+            .to_vec(),
+        );
+        let queries = build_title_queries(&titles, "series", Some(1), Some(3));
+        assert_eq!(queries[0], "To Be Hero X S01E03");
+        assert_eq!(&queries[5..], ["Tu Bian Yingxiong X", "凸变英雄X"]);
+        let files = [crate::scrapers::StreamFile {
+            file_index: 0,
+            filename: String::new(),
+            season_number: 1,
+            episode_number: 3,
+        }];
+        for (raw, kind, valid) in [
+            ("Tu.Bian.Yingxiong.X.S01E03.1080p", "series", true),
+            ("Unrelated.Show.S01E03.1080p", "series", false),
+            ("Tu.Bian.Yingxiong.X.1990.1080p", "movie", false),
+        ] {
+            assert_eq!(
+                validate_stream_core(
+                    &parser::parse_title(raw),
+                    &files,
+                    raw,
+                    &titles.aliases,
+                    &meta,
+                    kind
+                ),
+                valid,
+                "{raw}"
+            );
+        }
+    }
 
     #[test]
     fn indexer_imdb_match_does_not_allow_another_regional_edition() {
@@ -1109,7 +1184,14 @@ mod regional_identity_tests {
             let raw =
                 format!("BIGG BOSS ({edition}) S10 EP21 DAY 20 TRUE WEB-DL - 720p - AVC - AAC");
             assert_eq!(
-                validate_stream_core(&parser::parse_title(&raw), &files, &raw, &meta, "series"),
+                validate_stream_core(
+                    &parser::parse_title(&raw),
+                    &files,
+                    &raw,
+                    &[],
+                    &meta,
+                    "series"
+                ),
                 expected
             );
         }

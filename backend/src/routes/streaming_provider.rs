@@ -162,6 +162,46 @@ fn normalize_service(service: &str) -> &str {
 
 // ── Provider OAuth / device-code auth ────────────────────────────────────────
 
+// Credentials can look exactly like torrent hashes. Only opt out for successful
+// device grants, and never pass arbitrary provider fields through the exemption.
+fn device_grant_response(status: StatusCode, mut body: Value) -> Response {
+    if !status.is_success() || !body["device_code"].is_string() {
+        return (status, Json(body)).into_response();
+    }
+    if let Some(fields) = body.as_object_mut() {
+        fields.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "device_code"
+                    | "user_code"
+                    | "verification_url"
+                    | "verification_uri"
+                    | "direct_verification_url"
+                    | "verification_uri_complete"
+                    | "expires_in"
+                    | "interval"
+            )
+        });
+    }
+    (
+        status,
+        axum::Extension(crate::torrent_privacy_middleware::CredentialBody),
+        Json(body),
+    )
+        .into_response()
+}
+
+fn device_authorization_response(body: Value) -> Response {
+    if let Some(token) = body["token"].as_str() {
+        return (
+            axum::Extension(crate::torrent_privacy_middleware::CredentialBody),
+            Json(serde_json::json!({"token": token})),
+        )
+            .into_response();
+    }
+    Json(body).into_response()
+}
+
 /// GET /streaming_provider/realdebrid/get-device-code
 pub async fn realdebrid_get_device_code(State(state): State<Arc<AppState>>) -> Response {
     let url = format!(
@@ -176,11 +216,7 @@ pub async fn realdebrid_get_device_code(State(state): State<Arc<AppState>>) -> R
         Ok(resp) => {
             let status = resp.status();
             match resp.json::<Value>().await {
-                Ok(body) => (
-                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK),
-                    Json(body),
-                )
-                    .into_response(),
+                Ok(body) => device_grant_response(status, body),
                 Err(e) => {
                     tracing::error!("realdebrid_get_device_code: parse error: {e}");
                     (
@@ -225,7 +261,7 @@ pub async fn realdebrid_authorize(
     match realdebrid::authorize_device_code(state.http_for_provider("realdebrid"), &device_code)
         .await
     {
-        Ok(json_body) => (StatusCode::OK, Json(json_body)).into_response(),
+        Ok(json_body) => device_authorization_response(json_body),
         Err(e) => {
             tracing::error!("realdebrid_authorize: {e}");
             (
@@ -257,11 +293,7 @@ pub async fn debridlink_get_device_code(State(state): State<Arc<AppState>>) -> R
         Ok(resp) => {
             let status = resp.status();
             match resp.json::<Value>().await {
-                Ok(body) => (
-                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK),
-                    Json(body),
-                )
-                    .into_response(),
+                Ok(body) => device_grant_response(status, body),
                 Err(e) => {
                     tracing::error!("debridlink_get_device_code: parse error: {e}");
                     (
@@ -322,8 +354,9 @@ pub async fn debridlink_authorize(
                             json_body.get("refresh_token").and_then(|v| v.as_str())
                         {
                             let encoded = URL_SAFE_NO_PAD.encode(refresh_token.as_bytes());
-                            return (StatusCode::OK, Json(serde_json::json!({"token": encoded})))
-                                .into_response();
+                            return device_authorization_response(
+                                serde_json::json!({"token": encoded}),
+                            );
                         }
                         tracing::warn!("debridlink_authorize: no refresh_token in response");
                     }
@@ -600,6 +633,33 @@ pub async fn premiumize_oauth2_redirect(
 #[cfg(test)]
 mod oauth_tests {
     use super::*;
+    #[tokio::test]
+    async fn device_oauth_preserves_codes_and_tokens_without_exempting_provider_errors() {
+        use crate::torrent_privacy_middleware::CredentialBody;
+        use serde_json::json;
+        let secret = "a".repeat(40);
+        let grant = device_grant_response(
+            StatusCode::OK,
+            json!({"device_code":secret, "info_hash":secret, "interval":5}),
+        );
+        let authorized = device_authorization_response(json!({"token":secret,"info_hash":secret}));
+        for (response, field) in [(grant, "device_code"), (authorized, "token")] {
+            assert!(response.extensions().get::<CredentialBody>().is_some());
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body[field], secret);
+            assert!(body.get("info_hash").is_none());
+        }
+        for response in [
+            device_grant_response(StatusCode::BAD_REQUEST, json!({"device_code":secret})),
+            device_authorization_response(json!({"error":"authorization_pending"})),
+        ] {
+            assert!(response.extensions().get::<CredentialBody>().is_none());
+        }
+    }
+
     #[tokio::test]
     async fn premiumize_success_preserves_hash_like_credentials() {
         let token = "A".repeat(64);

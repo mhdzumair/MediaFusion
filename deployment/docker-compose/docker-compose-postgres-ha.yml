@@ -201,6 +201,7 @@ services:
     environment:
       # Use PgBouncer for write operations
       - POSTGRES_URI=postgresql+asyncpg://mediafusion:mediafusion@pgbouncer:6432/mediafusion
+      - POSTGRES_LISTEN_URI=postgresql://mediafusion:mediafusion@postgres:5432/mediafusion
       # Use read replica PgBouncer for read operations
       - POSTGRES_READ_URI=postgresql+asyncpg://mediafusion:mediafusion@pgbouncer-read:6432/mediafusion
       # Disable asyncpg prepared-statement cache — required for PgBouncer transaction mode
@@ -222,6 +223,7 @@ services:
   taskiq-worker-default:
     environment:
       - POSTGRES_URI=postgresql+asyncpg://mediafusion:mediafusion@pgbouncer:6432/mediafusion
+      - POSTGRES_LISTEN_URI=postgresql://mediafusion:mediafusion@postgres:5432/mediafusion
       - POSTGRES_READ_URI=postgresql+asyncpg://mediafusion:mediafusion@pgbouncer-read:6432/mediafusion
       - POSTGRES_USE_PGBOUNCER=true
       - REDIS_URL=redis://redis:6379
@@ -241,6 +243,7 @@ services:
     env_file: .env
     environment:
       - POSTGRES_URI=postgresql+asyncpg://mediafusion:mediafusion@pgbouncer:6432/mediafusion
+      - POSTGRES_LISTEN_URI=postgresql://mediafusion:mediafusion@postgres:5432/mediafusion
       - POSTGRES_READ_URI=postgresql+asyncpg://mediafusion:mediafusion@pgbouncer-read:6432/mediafusion
       - POSTGRES_USE_PGBOUNCER=true
       - REDIS_URL=redis://redis:6379
@@ -268,6 +271,7 @@ services:
     env_file: .env
     environment:
       - POSTGRES_URI=postgresql+asyncpg://mediafusion:mediafusion@pgbouncer:6432/mediafusion
+      - POSTGRES_LISTEN_URI=postgresql://mediafusion:mediafusion@postgres:5432/mediafusion
       - POSTGRES_READ_URI=postgresql+asyncpg://mediafusion:mediafusion@pgbouncer-read:6432/mediafusion
       - POSTGRES_USE_PGBOUNCER=true
       - REDIS_URL=redis://redis:6379
@@ -295,6 +299,7 @@ services:
     env_file: .env
     environment:
       - POSTGRES_URI=postgresql+asyncpg://mediafusion:mediafusion@pgbouncer:6432/mediafusion
+      - POSTGRES_LISTEN_URI=postgresql://mediafusion:mediafusion@postgres:5432/mediafusion
       - POSTGRES_READ_URI=postgresql+asyncpg://mediafusion:mediafusion@pgbouncer-read:6432/mediafusion
       - POSTGRES_USE_PGBOUNCER=true
       - REDIS_URL=redis://redis:6379

@@ -1,6 +1,36 @@
 //! Title-based search query templates for indexer scrapers (Prowlarr / Jackett).
 //! Ported from Python `IndexerBaseScraper.MOVIE/SERIES_SEARCH_QUERY_TEMPLATES`.
 
+/// Titles used for both issuing indexer queries and validating their results.
+pub struct IndexerTitles {
+    pub title: String,
+    pub year: Option<i32>,
+    pub aliases: Vec<String>,
+}
+
+impl IndexerTitles {
+    pub fn new(meta: &super::SearchMeta, candidates: Vec<String>) -> Self {
+        let mut seen = std::collections::HashSet::from([meta.title.trim().to_lowercase()]);
+        let aliases = candidates
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.chars().filter(|c| c.is_alphanumeric()).count() >= 2)
+            .filter(|s| seen.insert(s.to_lowercase()))
+            .filter(|s| crate::parser::series_identity::series_editions_match(s, &meta.title))
+            .take(2)
+            .collect();
+        Self {
+            title: meta.title.clone(),
+            year: meta.year,
+            aliases,
+        }
+    }
+
+    pub fn similarity(&self, parsed: &str) -> u32 {
+        crate::parser::max_similarity_ratio(parsed, &self.title, &self.aliases)
+    }
+}
+
 pub fn movie_title_queries(title: &str, year: Option<i32>) -> Vec<String> {
     let year = year.unwrap_or(0);
     vec![

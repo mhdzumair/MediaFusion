@@ -96,3 +96,49 @@ async fn regional_editions_keep_distinct_media_and_torznab_imdb_ids() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn anime_search_prioritizes_stored_romaji_and_native_titles() {
+    use mediafusion_api::scrapers::title_queries::IndexerTitles;
+    let _lock = common::lock_db_tests().await;
+    let pool = common::test_pool().await;
+    mediafusion_api::migrate::run(pool).await.unwrap();
+    let media_id = db::store_media(
+        pool,
+        &db::NormalizedMetadata {
+            media_type: db::MediaType::Series,
+            title: "To Be Hero X".into(),
+            original_title: Some("凸变英雄X".into()),
+            year: Some(2025),
+            aka_titles: vec![
+                db::NormalizedAkaTitle {
+                    title: "Another localized title".into(),
+                    language_code: None,
+                },
+                db::NormalizedAkaTitle {
+                    title: "Tu Bian Yingxiong X".into(),
+                    language_code: Some("romaji".into()),
+                },
+            ],
+            ..Default::default()
+        },
+        db::StoreMediaOpts {
+            existing_media_id: Some(db::MediaId(0)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let meta = db::get_media_meta(pool, media_id, "")
+        .await
+        .unwrap()
+        .unwrap();
+    let titles = IndexerTitles::new(&meta, db::media::anime_search_titles(pool, media_id).await);
+    sqlx::query("DELETE FROM media WHERE id = $1")
+        .bind(media_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(titles.aliases, ["Tu Bian Yingxiong X", "凸变英雄X"]);
+    assert_eq!(titles.similarity("Tu.Bian.Yingxiong.X"), 100);
+}

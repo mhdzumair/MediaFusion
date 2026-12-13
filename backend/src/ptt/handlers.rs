@@ -2003,6 +2003,14 @@ pub fn add_defaults(p: &mut Parser) {
             ..Default::default()
         },
     );
+    // Bare CA is also a country code, so require an explicit language tag.
+    p.add(
+        "languages",
+        rei(r"\b(?:catalan|catalán|català)\b"),
+        uniq_concat(value("ca")),
+        lo(false, false),
+    );
+
     // Spanish / Latino
     p.add(
         "languages",
