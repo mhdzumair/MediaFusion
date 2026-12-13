@@ -1,6 +1,8 @@
 /// TorBox streaming provider.
 ///
 /// Token format: raw API token used directly as Bearer.
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use crate::providers::{
@@ -147,25 +149,52 @@ async fn get_mylist(
     tb_get(http, token, &url, forward).await
 }
 
-fn find_torrent_in_list(list: &Value, info_hash: &str) -> Option<Value> {
-    let data = list.get("data")?;
-    if data.is_object() {
-        return data
-            .get("hash")
-            .and_then(Value::as_str)
-            .filter(|hash| hash.eq_ignore_ascii_case(info_hash))
-            .map(|_| data.clone());
+fn torrent_entries(list: &Value) -> &[Value] {
+    match list.get("data") {
+        Some(Value::Array(entries)) => entries,
+        Some(entry @ Value::Object(_)) => std::slice::from_ref(entry),
+        _ => &[],
     }
-    let arr = data.as_array()?;
-    let hash_lower = info_hash.to_lowercase();
-    arr.iter()
-        .find(|t| {
-            t.get("hash")
-                .and_then(|v| v.as_str())
-                .map(|h| h.to_lowercase() == hash_lower)
-                .unwrap_or(false)
+}
+
+fn torrent_hashes(torrent: &Value) -> impl Iterator<Item = &str> {
+    torrent
+        .get("hash")
+        .and_then(Value::as_str)
+        .into_iter()
+        .chain(
+            torrent
+                .get("alternative_hashes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        )
+}
+
+fn torrent_is_ready(torrent: &Value) -> bool {
+    torrent.get("download_finished").and_then(Value::as_bool) == Some(true)
+        && torrent.get("download_present").and_then(Value::as_bool) == Some(true)
+}
+
+fn matches_primary_hash(torrent: &Value, info_hash: &str) -> bool {
+    torrent
+        .get("hash")
+        .and_then(Value::as_str)
+        .is_some_and(|hash| hash.eq_ignore_ascii_case(info_hash))
+}
+
+fn find_playback_torrent<'a>(list: &'a Value, info_hash: &str) -> Option<&'a Value> {
+    // If there are duplicate entries, an unfinished one must not hide a ready copy.
+    torrent_entries(list)
+        .iter()
+        .filter(|torrent| torrent_hashes(torrent).any(|hash| hash.eq_ignore_ascii_case(info_hash)))
+        .min_by_key(|torrent| {
+            (
+                !torrent_is_ready(torrent),
+                !matches_primary_hash(torrent, info_hash),
+            )
         })
-        .cloned()
 }
 
 async fn get_queued(
@@ -178,19 +207,9 @@ async fn get_queued(
 }
 
 fn is_torrent_queued(queued: &Value, info_hash: &str) -> bool {
-    let hash_lower = info_hash.to_lowercase();
-    queued
-        .get("data")
-        .and_then(|d| d.as_array())
-        .map(|arr| {
-            arr.iter().any(|item| {
-                item.get("hash")
-                    .and_then(|v| v.as_str())
-                    .map(|h| h.to_lowercase() == hash_lower)
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
+    torrent_entries(queued)
+        .iter()
+        .any(|torrent| torrent_hashes(torrent).any(|hash| hash.eq_ignore_ascii_case(info_hash)))
 }
 
 async fn create_torrent(
@@ -379,20 +398,11 @@ async fn ready_playback_from_mylist(
     } else {
         get_mylist(http, token, forward).await?
     };
-    if let Some(torrent) = find_torrent_in_list(&mylist, info_hash) {
-        let finished = torrent
-            .get("download_finished")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let present = torrent
-            .get("download_present")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if finished && present {
-            return build_download_link_from_torrent(
-                token, &torrent, filename, file_index, season, episode,
-            );
-        }
+    if let Some(torrent) = find_playback_torrent(&mylist, info_hash).filter(|t| torrent_is_ready(t))
+    {
+        return build_download_link_from_torrent(
+            token, torrent, filename, file_index, season, episode,
+        );
     }
     Err(ProviderError::api(
         "Torrent is queued on TorBox but not yet downloaded",
@@ -429,19 +439,10 @@ pub async fn get_video_url(
 
     // Check if torrent already exists and is ready
     let mylist = get_mylist(http, token, forward).await?;
-    if let Some(torrent) = find_torrent_in_list(&mylist, info_hash) {
-        let finished = torrent
-            .get("download_finished")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let present = torrent
-            .get("download_present")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        if finished && present {
+    if let Some(torrent) = find_playback_torrent(&mylist, info_hash) {
+        if torrent_is_ready(torrent) {
             return build_download_link_from_torrent(
-                token, &torrent, filename, file_index, season, episode,
+                token, torrent, filename, file_index, season, episode,
             );
         }
         return Err(ProviderError::api(
@@ -550,7 +551,10 @@ pub async fn delete_torrent_by_hash(
     info_hash: &str,
 ) -> Result<bool, ProviderError> {
     let mylist = get_mylist(http, token, None).await?;
-    match find_torrent_in_list(&mylist, info_hash) {
+    match torrent_entries(&mylist)
+        .iter()
+        .find(|torrent| matches_primary_hash(torrent, info_hash))
+    {
         None => Ok(false),
         Some(torrent) => {
             if let Some(id) = torrent.get("id").and_then(|v| v.as_i64()) {
@@ -608,46 +612,104 @@ fn collect_cached_hashes(data: &Value, cached: &mut Vec<String>) {
     }
 }
 
+async fn check_cached_batch(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    hashes: &[&str],
+) -> Vec<String> {
+    let resp = match http
+        .post(url)
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "hashes": hashes }))
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(e) => {
+            tracing::debug!(
+                hashes = hashes.len(),
+                error_kind = crate::util::http::transport_error_kind(&e),
+                "torbox checkcached: {e}"
+            );
+            return Vec::new();
+        }
+    };
+    let mut reported = Vec::new();
+    if let Ok(body) = response_json(resp, "torbox checkcached").await
+        && body.get("success").and_then(Value::as_bool) != Some(false)
+        && let Some(data) = body.get("data")
+    {
+        collect_cached_hashes(data, &mut reported);
+    }
+    reported
+}
+
 /// Check which hashes are instantly cached on TorBox.
 ///
 /// Uses the POST batch endpoint (`{ hashes: [...] }`) so large stream lists are
 /// not limited by URL length. `format=object` — only cached hashes appear as keys.
 pub async fn check_cached(http: &reqwest::Client, token: &str, hashes: &[String]) -> Vec<String> {
-    if hashes.is_empty() {
-        return Vec::new();
-    }
+    let url = format!("{BASE_URL}/torrents/checkcached?format=object");
+    check_cached_at(http, &url, token, hashes).await
+}
 
+async fn check_cached_at(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    hashes: &[String],
+) -> Vec<String> {
     // POST accepts far more hashes per request than GET query params.
     const CHUNK: usize = 500;
+    // Keep extra traffic bounded even when a large batch contains many aliases.
+    let mut remaining_rechecks = 24;
     let mut cached = Vec::new();
-    let url = format!("{BASE_URL}/torrents/checkcached?format=object");
 
     for chunk in hashes.chunks(CHUNK) {
-        let payload = serde_json::json!({ "hashes": chunk });
-        let resp = match http
-            .post(&url)
-            .bearer_auth(token)
-            .json(&payload)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                // Best-effort: transport failure just skips the chunk; treat hashes as uncached.
-                tracing::debug!(
-                    hashes = chunk.len(),
-                    error_kind = crate::util::http::transport_error_kind(&e),
-                    "torbox checkcached: {e}"
-                );
-                continue;
+        let mut batch = chunk.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut pending = Vec::new();
+        loop {
+            let reported = check_cached_batch(http, url, token, &batch).await;
+            if !reported.is_empty() {
+                if batch.len() == 1 {
+                    // A hit in a single-hash request can only belong to that hash,
+                    // even if TorBox returned its canonical hash instead.
+                    cached.push(batch[0].to_string());
+                } else {
+                    let reported: HashSet<_> = reported
+                        .iter()
+                        .map(|hash| hash.to_ascii_lowercase())
+                        .collect();
+                    let original_len = batch.len();
+                    batch.retain(|hash| {
+                        let hit = reported.contains(&hash.to_ascii_lowercase());
+                        if hit {
+                            cached.push((*hash).to_string());
+                        }
+                        !hit
+                    });
+                    if batch.len() == original_len {
+                        // No returned hash identifies its request. Narrow the
+                        // candidates without treating unrelated misses as hits.
+                        let right = batch.split_off(batch.len() / 2);
+                        pending.push(right);
+                    }
+                    if !batch.is_empty() {
+                        // Recheck misses without the exact hits, which could
+                        // otherwise mask aliases that share a canonical hash.
+                        pending.push(batch);
+                    }
+                }
             }
-        };
-        let body: Value = match response_json(resp, "torbox checkcached").await {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if let Some(data) = body.get("data") {
-            collect_cached_hashes(data, &mut cached);
+            if remaining_rechecks == 0 {
+                break;
+            }
+            let Some(next) = pending.pop() else {
+                break;
+            };
+            remaining_rechecks -= 1;
+            batch = next;
         }
     }
     cached
@@ -668,22 +730,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ready_torrent_resolves_once_and_returns_metadata_for_playback_cache() {
+    async fn canonical_cache_hit_marks_requested_alias_without_marking_misses() {
+        use serde_json::json;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, method, path},
+        };
+
+        let server = MockServer::start().await;
+        for (hashes, data) in [
+            (vec!["canonical", "alias", "miss"], json!({"canonical": {}})),
+            (vec!["alias", "miss"], json!({"canonical": {}})),
+            (vec!["alias"], json!({"canonical": {}})),
+            (vec!["miss"], json!({})),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/torrents/checkcached"))
+                .and(body_json(json!({"hashes": hashes})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": data})))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let requested = ["canonical".into(), "alias".into(), "miss".into()];
+        let cached = super::check_cached_at(
+            &reqwest::Client::new(),
+            &format!("{}/torrents/checkcached", server.uri()),
+            "token",
+            &requested,
+        )
+        .await;
+        assert_eq!(cached, ["canonical", "alias"]);
+    }
+
+    #[tokio::test]
+    async fn ready_torrent_resolves_alternative_hash_and_returns_playback_metadata() {
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
             matchers::{method, path, query_param},
         };
         let server = MockServer::start().await;
+        let mut ready = ready_torrent();
+        ready["alternative_hashes"] = serde_json::json!(["abc123"]);
         Mock::given(method("GET"))
             .and(path("/proxy/forward"))
             .and(query_param(
                 "d",
                 format!("{}/torrents/mylist?bypass_cache=true", super::BASE_URL),
             ))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"success":true,"data":[ready_torrent()]})),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"success":true,"data":[
+                    {"id":1,"hash":"abc123","download_finished":false},
+                    ready
+                ]}),
+            ))
             .expect(1)
             .mount(&server)
             .await;
@@ -692,7 +792,7 @@ mod tests {
         let (url, files) = super::get_video_url(
             &http,
             "token",
-            "abcdef",
+            "ABC123",
             &[],
             None,
             Some(0),
