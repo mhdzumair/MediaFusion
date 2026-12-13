@@ -1,6 +1,6 @@
 [package]
 name = "mediafusion-api"
-version = "6.2.0"
+version = "6.3.0"
 edition = "2024"
 
 [features]

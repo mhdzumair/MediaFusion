@@ -238,7 +238,7 @@ services:
         condition: service_healthy
 
   taskiq-worker-scrapy:
-    image: mhdzumair/mediafusion:6.2.0
+    image: mhdzumair/mediafusion:6.3.0
     command: ["taskiq", "worker", "workers.taskiq_worker:broker_scrapy", "--workers", "1", "--max-async-tasks", "1", "--ack-type", "when_executed"]
     env_file: .env
     environment:
@@ -266,7 +266,7 @@ services:
       - mediafusion-network
 
   taskiq-worker-import:
-    image: mhdzumair/mediafusion:6.2.0
+    image: mhdzumair/mediafusion:6.3.0
     command: ["taskiq", "worker", "workers.taskiq_worker:broker_import", "--workers", "1", "--max-async-tasks", "4", "--ack-type", "when_executed"]
     env_file: .env
     environment:
@@ -294,7 +294,7 @@ services:
       - mediafusion-network
 
   taskiq-worker-priority:
-    image: mhdzumair/mediafusion:6.2.0
+    image: mhdzumair/mediafusion:6.3.0
     command: ["taskiq", "worker", "workers.taskiq_worker:broker_priority", "--workers", "1", "--max-async-tasks", "4", "--ack-type", "when_executed"]
     env_file: .env
     environment:
