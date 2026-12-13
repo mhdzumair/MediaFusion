@@ -1799,6 +1799,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#diagnosing-empty-torrent-results" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Diagnosing empty torrent results
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1989,6 +2000,17 @@
     <span class="md-ellipsis">
       
         Load testing
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#diagnosing-empty-torrent-results" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Diagnosing empty torrent results
       
     </span>
   </a>
@@ -2306,6 +2328,41 @@
 </span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="w">  </span>--host<span class="w"> </span>http://localhost:8000<span class="w"> </span><span class="se">\</span>
 </span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="w">  </span>--html<span class="w"> </span>perf/results/soak-<span class="k">$(</span>date<span class="w"> </span>+%Y%m%d<span class="k">)</span>.html
 </span></code></pre></div>
+<h2 id="diagnosing-empty-torrent-results">Diagnosing empty torrent results<a class="headerlink" href="#diagnosing-empty-torrent-results" title="Permanent link">¶</a></h2>
+<p>To trace a request that reaches the stream pipeline, set
+<code>RUST_LOG=info,mediafusion_api::routes::stream=debug,mediafusion_api::scrapers::orchestrator=debug</code>
+on the API. Follow the media ID, season and episode through these events.</p>
+<table>
+<thead>
+<tr>
+<th>Event</th>
+<th>What to check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>stream media lookup</code></td>
+<td>A zero media ID with no related IDs means lookup found no matching record. Check whether live search was enabled.</td>
+</tr>
+<tr>
+<td><code>torrent indexer matching</code></td>
+<td>Compare the number of scrapers and candidates with the number matched. A cached response or a live search cooldown can skip this step.</td>
+</tr>
+<tr>
+<td><code>torrent discovery</code></td>
+<td>Compare stored results with newly persisted live results.</td>
+</tr>
+<tr>
+<td><code>torrent provider cache results</code></td>
+<td>Check the number of positive cache hits for each provider. Zero hits alone cannot distinguish an unavailable provider from uncached content.</td>
+</tr>
+<tr>
+<td><code>torrent candidate filtering</code></td>
+<td>Compare counts before and after preferences. A torrent can pair with multiple providers. Zero eligible pairs can reflect provider settings, private tracker restrictions or cached-only mode.</td>
+</tr>
+</tbody>
+</table>
+<p>These counters describe intermediate results. Sorting, limits and formatting can still change the final count. When sharing diagnostics, omit credentials, installation URLs and raw request headers.</p>
 
 
 

@@ -2553,6 +2553,11 @@
 <td>Primary read-write PostgreSQL connection string.</td>
 </tr>
 <tr>
+<td><code>POSTGRES_LISTEN_URI</code></td>
+<td><code>POSTGRES_URI</code></td>
+<td>Worker notification connection. With transaction pooling, use a direct connection to the primary or a session-pooled endpoint for the same database.</td>
+</tr>
+<tr>
 <td><code>POSTGRES_READ_URI</code></td>
 <td>—</td>
 <td>Optional read-replica URI. Read queries route here when set.</td>

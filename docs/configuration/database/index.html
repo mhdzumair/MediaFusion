@@ -2049,6 +2049,11 @@
 <td>Primary read-write connection string</td>
 </tr>
 <tr>
+<td><code>POSTGRES_LISTEN_URI</code></td>
+<td><code>POSTGRES_URI</code></td>
+<td>Worker notification connection. With transaction pooling, use a direct connection to the primary or a session-pooled endpoint for the same database.</td>
+</tr>
+<tr>
 <td><code>POSTGRES_READ_URI</code></td>
 <td><code>None</code></td>
 <td>Optional read-replica URI. If set, read queries route here.</td>
