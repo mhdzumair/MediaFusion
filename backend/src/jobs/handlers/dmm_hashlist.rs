@@ -3,14 +3,14 @@
 /// Mirrors the Python `DMMHashlistScraper` in `workers/scrapers/dmm_hashlist.py`.
 ///
 /// Algorithm (incremental pass):
-///   1. Fetch the latest N commits from the GitHub repo.
-///   2. Stop at the commit SHA stored in Redis under `dmm_hashlist_scraper:latest_commit_sha`.
-///   3. For each new commit, iterate its changed HTML files.
+///   1. Bootstrap from the latest N commits, then compare from the saved SHA.
+///   2. Process the oldest pending commits first, up to the configured limit.
+///   3. For each new commit, iterate its changed HTML and stored list files.
 ///      - Skip file blobs already in `dmm_hashlist_scraper:processed_file_shas`.
 ///      - Fetch the raw file, extract the DMM iframe hash fragment, decompress
 ///        the LZString-encoded JSON payload, and store new torrent_stream rows.
 ///      - Mark blob SHA as processed.
-///   4. Update `dmm_hashlist_scraper:latest_commit_sha` to the head SHA.
+///   4. Advance the checkpoint after each completed commit.
 ///
 /// Backfill pass (optional, walks parents of the oldest known commit):
 ///   Uses `dmm_hashlist_scraper:backfill_next_commit_sha`.
@@ -18,7 +18,7 @@
 /// GitHub repo settings come from `AppConfig` (`DMM_HASHLIST_*`, optional
 /// `DMM_HASHLIST_GITHUB_TOKEN` / `GITHUB_TOKEN` for authenticated API access).
 use async_trait::async_trait;
-use fred::prelude::{KeysInterface, SetsInterface};
+use fred::prelude::{HashesInterface, KeysInterface, SetsInterface};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use tracing::{debug, info, warn};
@@ -38,6 +38,8 @@ use crate::{
 // ─── Redis key constants (must match Python side) ─────────────────────────────
 
 const LATEST_SHA_KEY: &str = "dmm_hashlist_scraper:latest_commit_sha";
+const INITIAL_SHA_KEY: &str = "dmm_hashlist_scraper:initial_commit_sha";
+const OFFSETS_KEY: &str = "dmm_hashlist_scraper:file_offsets";
 const BACKFILL_SHA_KEY: &str = "dmm_hashlist_scraper:backfill_next_commit_sha";
 const PROCESSED_FILES_KEY: &str = "dmm_hashlist_scraper:processed_file_shas";
 const STATUS_KEY: &str = "dmm_hashlist:status";
@@ -50,7 +52,7 @@ const FULL_INGEST_MAX_ITERATIONS: usize = 200;
 /// Extracts the base64url-encoded LZString payload from the DMM iframe wrapper.
 /// `<iframe src="https://debridmediamanager.com/hashlist#{payload}"></iframe>`
 static IFRAME_FRAG_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<iframe\s+src="https://debridmediamanager\.com/hashlist#([^"]+)"></iframe>"#)
+    Regex::new(r#"<iframe\b[^>]*\bsrc=["']https://debridmediamanager\.com/hashlist#([^"']+)["']"#)
         .expect("iframe fragment regex")
 });
 
@@ -175,13 +177,38 @@ fn extract_hash_fragment(html: &str) -> Option<String> {
     Some(caps[1].to_string())
 }
 
-fn decode_hashlist_payload(encoded: &str) -> Vec<HashlistEntry> {
+async fn resolve_payload(
+    http: &reqwest::Client,
+    root: &str,
+    token: Option<&str>,
+    mut text: String,
+) -> Result<Vec<HashlistEntry>, JobError> {
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        let fragment = if text.trim_start().starts_with('<') {
+            extract_hash_fragment(&text).ok_or_else(|| JobError::other("Missing DMM iframe"))?
+        } else {
+            text
+        };
+        let Some(id) = fragment.trim().strip_prefix("id=") else {
+            return decode_hashlist_payload(fragment.trim());
+        };
+        let uuid = uuid::Uuid::parse_str(id).map_err(|_| JobError::other("Invalid DMM list ID"))?;
+        if !uuid.to_string().eq_ignore_ascii_case(id) || !visited.insert(uuid) || visited.len() > 3
+        {
+            return Err(JobError::other("Invalid or recursive DMM list reference"));
+        }
+        text = github_get_text(http, &format!("{root}/lists/{uuid}.txt"), token).await?;
+    }
+}
+
+fn decode_hashlist_payload(encoded: &str) -> Result<Vec<HashlistEntry>, JobError> {
     // Decompress using the lz-str crate (LZString.decompressFromEncodedURIComponent)
     let decompressed = match lz_str::decompress_from_encoded_uri_component(encoded) {
         Some(d) => d,
         None => {
             warn!("dmm_hashlist: LZString decompression returned None");
-            return vec![];
+            return Err(JobError::other("Invalid compressed DMM payload"));
         }
     };
 
@@ -190,7 +217,7 @@ fn decode_hashlist_payload(encoded: &str) -> Vec<HashlistEntry> {
         Ok(s) => s,
         Err(e) => {
             warn!("dmm_hashlist: UTF-16 decode error: {e}");
-            return vec![];
+            return Err(JobError::other("Invalid DMM text"));
         }
     };
 
@@ -198,7 +225,7 @@ fn decode_hashlist_payload(encoded: &str) -> Vec<HashlistEntry> {
         Ok(v) => v,
         Err(e) => {
             warn!("dmm_hashlist: JSON parse error: {e}");
-            return vec![];
+            return Err(JobError::other("Invalid DMM JSON"));
         }
     };
 
@@ -206,9 +233,9 @@ fn decode_hashlist_payload(encoded: &str) -> Vec<HashlistEntry> {
         serde_json::Value::Array(arr) => arr,
         serde_json::Value::Object(obj) => match obj.get("torrents") {
             Some(serde_json::Value::Array(arr)) => arr,
-            _ => return vec![],
+            _ => return Err(JobError::other("Missing DMM torrents")),
         },
-        _ => return vec![],
+        _ => return Err(JobError::other("Invalid DMM payload")),
     };
 
     let mut entries = Vec::new();
@@ -249,7 +276,10 @@ fn decode_hashlist_payload(encoded: &str) -> Vec<HashlistEntry> {
     let mut seen = std::collections::HashSet::new();
     entries.retain(|e| seen.insert(e.info_hash.clone()));
 
-    entries
+    if entries.is_empty() && !torrent_rows.is_empty() {
+        return Err(JobError::other("No valid DMM rows"));
+    }
+    Ok(entries)
 }
 
 // ─── Stream building ────────────────────────────────────────────────────────────
@@ -379,17 +409,20 @@ async fn store_torrent_stream(
         uploader: None,
     };
 
-    stream_convert::write_back_torrents(
-        pool,
-        &[stream],
-        &resolved.meta,
+    if resolved.meta.media_id.0 <= 0 {
+        return Ok(false);
+    }
+    let opts = stream_convert::scraper_store_opts(
+        resolved.meta.media_id,
         &resolved.media_type,
         resolved.season,
         resolved.episode,
+    );
+    Ok(
+        crate::db::store_torrent_stream(pool, &(&stream).into(), &opts)
+            .await?
+            .was_inserted(),
     )
-    .await;
-
-    Ok(true)
 }
 
 // ─── Commit processing ────────────────────────────────────────────────────────
@@ -400,7 +433,41 @@ struct CommitStats {
     next_parent_sha: Option<String>,
 }
 
+fn redis_error(e: fred::error::Error) -> JobError {
+    JobError::other(format!("DMM checkpoint: {e}"))
+}
+
+// Persist only complete chunks. A retry replays at most one chunk, and the
+// caller marks the entire blob seen only after the final chunk succeeds.
+async fn store_chunks<'a, Store, Save>(
+    entries: &'a [HashlistEntry],
+    offset: usize,
+    mut store: impl FnMut(&'a HashlistEntry) -> Store,
+    mut save: impl FnMut(usize) -> Save,
+) -> Result<usize, JobError>
+where
+    Store: Future<Output = Result<bool, JobError>> + Send,
+    Save: Future<Output = Result<(), JobError>> + Send,
+{
+    let remaining = entries
+        .get(offset..)
+        .ok_or_else(|| JobError::other("Invalid DMM offset"))?;
+    let mut created = 0;
+    let mut done = offset;
+    for chunk in remaining.chunks(50) {
+        for entry in chunk {
+            created += usize::from(store(entry).await?);
+        }
+        done += chunk.len();
+        if done < entries.len() {
+            save(done).await?;
+        }
+    }
+    Ok(created)
+}
+
 async fn process_commit(
+    ctx: &JobCtx,
     http: &reqwest::Client,
     pool: &sqlx::PgPool,
     redis: &fred::clients::Client,
@@ -416,7 +483,8 @@ async fn process_commit(
         "https://api.github.com/repos/{}/{}/commits/{}",
         app_cfg.dmm_hashlist_repo_owner, app_cfg.dmm_hashlist_repo_name, commit_sha
     );
-    let commit_data = github_get_json(http, &commit_url, github_token).await?;
+    let commit_data =
+        github_get_json(http, &format!("{commit_url}?per_page=100"), github_token).await?;
 
     let next_parent_sha = commit_data
         .get("parents")
@@ -426,13 +494,38 @@ async fn process_commit(
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    let files = match commit_data.get("files").and_then(|v| v.as_array()) {
-        Some(f) => f.clone(),
-        None => vec![],
-    };
+    let mut files = commit_data["files"]
+        .as_array()
+        .ok_or_else(|| JobError::other("Missing commit files"))?
+        .clone();
+    while !files.is_empty() && files.len().is_multiple_of(100) {
+        let page = files.len() / 100 + 1;
+        let data = github_get_json(
+            http,
+            &format!("{commit_url}?per_page=100&page={page}"),
+            github_token,
+        )
+        .await?;
+        let batch = data["files"]
+            .as_array()
+            .ok_or_else(|| JobError::other("Missing commit files"))?;
+        files.extend_from_slice(batch);
+        if batch.len() < 100 {
+            break;
+        }
+    }
+    let root = format!(
+        "https://raw.githubusercontent.com/{}/{}/{commit_sha}",
+        app_cfg.dmm_hashlist_repo_owner, app_cfg.dmm_hashlist_repo_name
+    );
 
     let mut files_processed = 0usize;
     let mut streams_created = 0usize;
+    let changed_paths: std::collections::HashSet<_> = files
+        .iter()
+        .filter(|file| file["status"] != "removed")
+        .filter_map(|file| file["filename"].as_str())
+        .collect();
 
     for file_data in &files {
         let file_path = match file_data.get("filename").and_then(|v| v.as_str()) {
@@ -440,91 +533,81 @@ async fn process_commit(
             None => continue,
         };
 
-        if !file_path.ends_with(".html") {
+        if file_data["status"] == "removed"
+            || !(file_path.ends_with(".html")
+                || (file_path.starts_with("lists/") && file_path.ends_with(".txt")))
+        {
             continue;
         }
 
-        let blob_sha = file_data.get("sha").and_then(|v| v.as_str()).unwrap_or("");
+        let blob_sha = file_data["sha"]
+            .as_str()
+            .ok_or_else(|| JobError::other("Missing DMM blob SHA"))?;
 
         // Check if already processed
-        if !blob_sha.is_empty() {
-            let seen: bool = redis
-                .sismember::<bool, _, _>(PROCESSED_FILES_KEY, blob_sha)
-                .await
-                .unwrap_or(false);
-            if seen {
-                continue;
-            }
-        }
-
-        // Prefer raw_url from API response, fall back to constructed URL
-        let raw_url = file_data
-            .get("raw_url")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!(
-                    "https://raw.githubusercontent.com/{}/{}/{}/{}",
-                    app_cfg.dmm_hashlist_repo_owner,
-                    app_cfg.dmm_hashlist_repo_name,
-                    app_cfg.dmm_hashlist_branch,
-                    file_path
-                )
-            });
-
-        let html = match github_get_text(http, &raw_url, github_token).await {
-            Ok(h) => h,
-            Err(e) => {
-                warn!("dmm_hashlist: failed to fetch {}: {e}", file_path);
-                // Still mark as seen to avoid retrying a permanently broken file
-                if !blob_sha.is_empty() {
-                    let _ = redis.sadd::<(), _, _>(PROCESSED_FILES_KEY, blob_sha).await;
-                }
-                continue;
-            }
-        };
-
-        let encoded_payload = match extract_hash_fragment(&html) {
-            Some(p) => p,
-            None => {
-                debug!("dmm_hashlist: no hash fragment in {}", file_path);
-                if !blob_sha.is_empty() {
-                    let _ = redis.sadd::<(), _, _>(PROCESSED_FILES_KEY, blob_sha).await;
-                }
-                continue;
-            }
-        };
-
-        let entries = decode_hashlist_payload(&encoded_payload);
-        let mut file_new = 0usize;
-
-        for entry in &entries {
-            match store_torrent_stream(
-                pool,
-                http,
-                entry,
-                tmdb_api_key,
-                tvdb_api_key,
-                cinemeta_fallback,
-                keyword_filters,
-            )
+        if redis
+            .sismember::<bool, _, _>(PROCESSED_FILES_KEY, blob_sha)
             .await
-            {
-                Ok(true) => file_new += 1,
-                Ok(false) => {}
-                Err(e) => {
-                    warn!("dmm_hashlist: DB error storing {}: {e}", entry.info_hash);
-                }
-            }
+            .map_err(redis_error)?
+        {
+            continue;
         }
+
+        let text = github_get_text(http, &format!("{root}/{file_path}"), github_token).await?;
+        // A wrapper and its data can land together. Process the data blob
+        // directly so a later change to just the list has its own identity.
+        if file_path.ends_with(".html")
+            && let Some(fragment) = extract_hash_fragment(&text)
+            && let Some(id) = fragment.strip_prefix("id=")
+            && uuid::Uuid::parse_str(id).is_ok()
+            && changed_paths.contains(format!("lists/{id}.txt").as_str())
+        {
+            continue;
+        }
+        let entries = resolve_payload(http, &root, github_token, text).await?;
+        let offset = redis
+            .hget::<Option<usize>, _, _>(OFFSETS_KEY, blob_sha)
+            .await
+            .map_err(redis_error)?
+            .unwrap_or_default();
+        let file_new = store_chunks(
+            &entries,
+            offset,
+            |entry| async move {
+                if ctx.is_cancelled() {
+                    return Err(JobError::Cancelled);
+                }
+                Ok(store_torrent_stream(
+                    pool,
+                    http,
+                    entry,
+                    tmdb_api_key,
+                    tvdb_api_key,
+                    cinemeta_fallback,
+                    keyword_filters,
+                )
+                .await?)
+            },
+            |done| async move {
+                redis
+                    .hset::<(), _, _>(OFFSETS_KEY, (blob_sha, done))
+                    .await
+                    .map_err(redis_error)
+            },
+        )
+        .await?;
 
         streams_created += file_new;
         files_processed += 1;
 
-        if !blob_sha.is_empty() {
-            let _ = redis.sadd::<(), _, _>(PROCESSED_FILES_KEY, blob_sha).await;
-        }
+        redis
+            .sadd::<(), _, _>(PROCESSED_FILES_KEY, blob_sha)
+            .await
+            .map_err(redis_error)?;
+        redis
+            .hdel::<(), _, _>(OFFSETS_KEY, blob_sha)
+            .await
+            .map_err(redis_error)?;
 
         info!(
             "dmm_hashlist: file={} entries={} new={}",
@@ -614,10 +697,56 @@ async fn write_dmm_status(
     Ok(())
 }
 
-async fn reset_checkpoints(redis: &fred::clients::Client) {
-    let _ = redis.del::<(), _>(LATEST_SHA_KEY).await;
-    let _ = redis.del::<(), _>(BACKFILL_SHA_KEY).await;
-    let _ = redis.del::<(), _>(PROCESSED_FILES_KEY).await;
+async fn reset_checkpoints(redis: &fred::clients::Client) -> Result<(), JobError> {
+    redis
+        .del::<(), _>(vec![
+            LATEST_SHA_KEY,
+            INITIAL_SHA_KEY,
+            OFFSETS_KEY,
+            BACKFILL_SHA_KEY,
+            PROCESSED_FILES_KEY,
+        ])
+        .await
+        .map_err(redis_error)
+}
+
+fn pending_commits(
+    data: &serde_json::Value,
+    checkpoint: Option<&str>,
+    limit: usize,
+) -> Result<Vec<String>, JobError> {
+    // GitHub compare pages are oldest-first, unlike the branch commits endpoint.
+    let rows = if let Some(base) = checkpoint {
+        if data["merge_base_commit"]["sha"] != base
+            || !matches!(data["status"].as_str(), Some("ahead" | "identical"))
+        {
+            return Err(JobError::other(
+                "DMM checkpoint is not an ancestor of the branch",
+            ));
+        }
+        &data["commits"]
+    } else {
+        data
+    };
+    let mut commits = rows
+        .as_array()
+        .ok_or_else(|| JobError::other("Missing DMM commits"))?
+        .iter()
+        .take(limit)
+        .map(|row| {
+            row["sha"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| JobError::other("Missing DMM commit SHA"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if checkpoint.is_none() {
+        commits.reverse();
+    } else if data["status"] == "ahead" && commits.is_empty() {
+        return Err(JobError::other("Empty DMM comparison"));
+    }
+    Ok(commits)
 }
 
 async fn run_ingestion(
@@ -644,85 +773,77 @@ async fn run_ingestion(
     // ── Incremental pass ────────────────────────────────────────────────
 
     if app_cfg.dmm_hashlist_commits_per_run > 0 {
-        let per_page = app_cfg.dmm_hashlist_commits_per_run.min(100);
-        let commits_url = format!(
-            "https://api.github.com/repos/{}/{}/commits?sha={}&per_page={}",
-            app_cfg.dmm_hashlist_repo_owner,
-            app_cfg.dmm_hashlist_repo_name,
-            app_cfg.dmm_hashlist_branch,
-            per_page
-        );
-
-        let commits = github_get_json(http, &commits_url, github_token)
+        let limit = app_cfg.dmm_hashlist_commits_per_run.min(100);
+        let base = redis
+            .get::<Option<String>, _>(LATEST_SHA_KEY)
             .await
-            .unwrap_or(serde_json::Value::Array(vec![]));
-
-        let commit_list = match commits.as_array() {
-            Some(arr) => arr.clone(),
-            None => vec![],
+            .map_err(redis_error)?;
+        let repo = format!(
+            "https://api.github.com/repos/{}/{}",
+            app_cfg.dmm_hashlist_repo_owner, app_cfg.dmm_hashlist_repo_name
+        );
+        let branch = &app_cfg.dmm_hashlist_branch;
+        let to_process = if let Some(sha) = &base {
+            let url = format!("{repo}/compare/{sha}...{branch}?per_page={limit}&page=1");
+            pending_commits(
+                &github_get_json(http, &url, github_token).await?,
+                Some(sha),
+                limit,
+            )?
+        } else if let Some(first) = redis
+            .get::<Option<String>, _>(INITIAL_SHA_KEY)
+            .await
+            .map_err(redis_error)?
+        {
+            vec![first]
+        } else {
+            let url = format!("{repo}/commits?sha={branch}&per_page={limit}");
+            let batch = pending_commits(
+                &github_get_json(http, &url, github_token).await?,
+                None,
+                limit,
+            )?;
+            // Pin the first attempt so a moving head cannot displace a failed bootstrap.
+            if let Some(first) = batch.first() {
+                redis
+                    .set::<(), _, _>(INITIAL_SHA_KEY, first.as_str(), None, None, false)
+                    .await
+                    .map_err(redis_error)?;
+            }
+            batch
         };
+        for commit_sha in to_process {
+            if ctx.is_cancelled() {
+                return Err(JobError::Cancelled);
+            }
 
-        if !commit_list.is_empty() {
-            let latest_known_sha: Option<String> = redis
-                .get::<Option<String>, _>(LATEST_SHA_KEY)
+            let commit_stats = process_commit(
+                ctx,
+                http,
+                pool,
+                redis,
+                app_cfg,
+                &commit_sha,
+                tmdb_api_key,
+                tvdb_api_key,
+                cinemeta_fallback,
+                github_token,
+                keyword_filters,
+            )
+            .await?;
+            redis
+                .set::<(), _, _>(LATEST_SHA_KEY, commit_sha, None, None, false)
                 .await
-                .unwrap_or(None);
-
-            let head_sha = commit_list
-                .first()
-                .and_then(|c| c.get("sha"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-
-            let mut to_process: Vec<String> = Vec::new();
-            for commit in &commit_list {
-                let sha = match commit.get("sha").and_then(|v| v.as_str()) {
-                    Some(s) => s.to_string(),
-                    None => continue,
-                };
-                if let Some(ref known) = latest_known_sha
-                    && sha == *known
-                {
-                    break;
-                }
-                to_process.push(sha);
+                .map_err(redis_error)?;
+            if base.is_none() && stats.incr_commits == 0 {
+                redis
+                    .del::<(), _>(INITIAL_SHA_KEY)
+                    .await
+                    .map_err(redis_error)?;
             }
-
-            for commit_sha in to_process.into_iter().rev() {
-                if ctx.is_cancelled() {
-                    return Err(JobError::Cancelled);
-                }
-
-                match process_commit(
-                    http,
-                    pool,
-                    redis,
-                    app_cfg,
-                    &commit_sha,
-                    tmdb_api_key,
-                    tvdb_api_key,
-                    cinemeta_fallback,
-                    github_token,
-                    keyword_filters,
-                )
-                .await
-                {
-                    Ok(commit_stats) => {
-                        stats.incr_commits += 1;
-                        stats.incr_files += commit_stats.files_processed;
-                        stats.incr_streams += commit_stats.streams_created;
-                    }
-                    Err(e) => {
-                        warn!("dmm_hashlist: commit {} failed: {e}", commit_sha);
-                    }
-                }
-            }
-
-            if let Some(ref sha) = head_sha {
-                let _ = redis
-                    .set::<(), _, _>(LATEST_SHA_KEY, sha.as_str(), None, None, false)
-                    .await;
-            }
+            stats.incr_commits += 1;
+            stats.incr_files += commit_stats.files_processed;
+            stats.incr_streams += commit_stats.streams_created;
         }
     }
 
@@ -732,7 +853,7 @@ async fn run_ingestion(
         let backfill_sha: Option<String> = redis
             .get::<Option<String>, _>(BACKFILL_SHA_KEY)
             .await
-            .unwrap_or(None);
+            .map_err(redis_error)?;
 
         let next_sha = match backfill_sha.as_deref() {
             Some(BACKFILL_DONE) => {
@@ -801,6 +922,7 @@ async fn run_ingestion(
             }
 
             match process_commit(
+                ctx,
                 http,
                 pool,
                 redis,
@@ -878,7 +1000,7 @@ impl JobHandler for DmmHashlistScraper {
         let redis = &ctx.state.redis;
 
         if reset {
-            reset_checkpoints(redis).await;
+            reset_checkpoints(redis).await?;
         }
 
         let tmdb_api_key = app_cfg.tmdb_api_key.as_deref();
@@ -957,6 +1079,111 @@ impl JobHandler for DmmHashlistScraper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interrupted_file_resumes_after_last_complete_chunk() {
+        let rows: Vec<_> = (0..104)
+            .map(|size| HashlistEntry {
+                filename: "Example.mkv".into(),
+                info_hash: format!("{size:040x}"),
+                size,
+            })
+            .collect();
+        let mut offset = 0;
+        let first = store_chunks(
+            &rows,
+            0,
+            |entry| async move {
+                if entry.size == 53 {
+                    return Err(JobError::other("write failed"));
+                }
+                Ok(true)
+            },
+            |done| {
+                offset = done;
+                std::future::ready(Ok(()))
+            },
+        )
+        .await;
+        assert!(first.is_err());
+        assert_eq!(offset, 50);
+        let mut retried = Vec::new();
+        let count = store_chunks(
+            &rows,
+            offset,
+            |entry| {
+                retried.push(entry.size);
+                std::future::ready(Ok(entry.size >= 53))
+            },
+            |done| {
+                offset = done;
+                std::future::ready(Ok(()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(retried, (50..104).collect::<Vec<_>>());
+        assert_eq!(count, 51);
+        assert_eq!(offset, 100);
+    }
+
+    #[test]
+    fn oldest_pending_commits_win_even_with_a_large_backlog() {
+        use serde_json::json;
+        let history = json!({"status":"ahead","merge_base_commit":{"sha":"base"},
+            "ahead_by":1500,"commits":[{"sha":"a"},{"sha":"b"},{"sha":"c"}]});
+        assert_eq!(
+            pending_commits(&history, Some("base"), 2).unwrap(),
+            ["a", "b"]
+        );
+        assert!(pending_commits(&history, Some("lost"), 2).is_err());
+        assert_eq!(
+            pending_commits(&json!([{"sha":"b"},{"sha":"a"}]), None, 2).unwrap(),
+            ["a", "b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn stored_and_inline_lists_decode_at_the_same_revision() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        let root = format!("{}/revision", server.uri());
+        let id = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
+        let payload = lz_str::compress_to_encoded_uri_component(
+            r#"{"torrents":[{"filename":"Example.mkv","hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#,
+        );
+        Mock::given(path(format!("/revision/lists/{id}.txt")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(payload.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        for fragment in [format!("id={id}"), payload] {
+            let html = format!(
+                r#"<iframe src="https://debridmediamanager.com/hashlist#{fragment}"></iframe>"#
+            );
+            let rows = resolve_payload(&http, &root, None, html).await.unwrap();
+            assert_eq!(rows[0].filename, "Example.mkv");
+        }
+    }
+
+    #[tokio::test]
+    async fn unusable_lists_fail_instead_of_becoming_empty_successes() {
+        let server = wiremock::MockServer::start().await;
+        let http = reqwest::Client::new();
+        for text in [
+            "id=../other",
+            "id=aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb",
+            "<html/>",
+            "bad",
+        ] {
+            assert!(
+                resolve_payload(&http, &server.uri(), None, text.into())
+                    .await
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn is_valid_metadata_match_accepts_confident_series_year() {
