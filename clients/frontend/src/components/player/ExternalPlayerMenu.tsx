@@ -44,6 +44,13 @@ const EXTERNAL_PLAYERS: ExternalPlayer[] = [
     platforms: ['desktop', 'mobile', 'tv'],
   },
   {
+    name: 'Movento',
+    icon: <Tv className="h-4 w-4" />,
+    protocol: 'movento://x-callback-url/play?url=',
+    description: 'Movento (Apple TV, iOS, Mac)',
+    platforms: ['desktop', 'mobile', 'tv'],
+  },
+  {
     name: 'mpv',
     icon: <MonitorPlay className="h-4 w-4" />,
     protocol: 'mpv://',
@@ -80,6 +87,8 @@ function buildPlayerUrl(player: ExternalPlayer, streamUrl: string): string {
     case 'VLC':
       return `${player.protocol}${streamUrl}`
     case 'Infuse':
+      return `${player.protocol}${encodeURIComponent(streamUrl)}`
+    case 'Movento':
       return `${player.protocol}${encodeURIComponent(streamUrl)}`
     case 'mpv':
       // mpv-handler expects the URL without encoding
