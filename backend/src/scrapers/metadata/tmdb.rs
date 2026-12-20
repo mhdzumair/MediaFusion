@@ -69,19 +69,33 @@ pub async fn fetch_by_id(
     Some(meta)
 }
 
+fn season_numbers(show: &Value) -> Vec<i32> {
+    let mut numbers: Vec<_> = show["seasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|season| i32::try_from(season["season_number"].as_u64()?).ok())
+        .collect();
+    if numbers.is_empty() {
+        // The count excludes specials; only request season zero when advertised.
+        let count = show["number_of_seasons"]
+            .as_u64()
+            .and_then(|n| i32::try_from(n).ok())
+            .unwrap_or_default();
+        return (1..=count).collect();
+    }
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
+
 async fn fetch_all_seasons(
     http: &reqwest::Client,
     api_key: &str,
     tmdb_id: &str,
     show_data: &Value,
 ) -> Vec<NormalizedSeason> {
-    let max_season = show_data["number_of_seasons"].as_i64().unwrap_or(0) as i32;
-    if max_season <= 0 {
-        return vec![];
-    }
-
-    let season_numbers: Vec<i32> = (0..=max_season).collect();
-    let fetched: Vec<Option<NormalizedSeason>> = stream::iter(season_numbers)
+    let fetched: Vec<Option<NormalizedSeason>> = stream::iter(season_numbers(show_data))
         .map(|n| {
             let http = http.clone();
             let api_key = api_key.to_string();
@@ -109,6 +123,8 @@ async fn fetch_season(
         .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
+        .ok()?
+        .error_for_status()
         .ok()?
         .json()
         .await
@@ -692,6 +708,29 @@ pub fn to_legacy_details(meta: &NormalizedMetadata) -> super::TmdbDetails {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn advertised_seasons_can_be_sparse_or_specials_only() {
+        let show = json!({"number_of_seasons":2,"seasons":[
+            {"season_number":3},{"season_number":1},{"season_number":3},{"season_number":-1}
+        ]});
+        assert_eq!(season_numbers(&show), [1, 3]);
+        assert_eq!(
+            season_numbers(&json!({"seasons":[{"season_number":0}]})),
+            [0]
+        );
+    }
+
+    #[test]
+    fn count_fallback_never_invents_specials() {
+        for seasons in [json!(null), json!([]), json!([{},{"season_number":"bad"}])] {
+            assert_eq!(
+                season_numbers(&json!({"number_of_seasons":2,"seasons":seasons})),
+                [1, 2]
+            );
+        }
+        assert!(season_numbers(&json!({})).is_empty());
+    }
 
     #[test]
     fn regional_series_uses_original_language_to_preserve_identity() {
