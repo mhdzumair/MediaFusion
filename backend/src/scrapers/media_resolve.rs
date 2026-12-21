@@ -718,7 +718,9 @@ async fn try_ensure_media_for_import(
         return Ok(Some(id));
     }
 
-    if let Some(id) = crate::db::get_media_id_by_external_id(pool, meta_id, Some(meta_type)).await?
+    if matches!(mode, ImportMode::Standard { .. })
+        && let Some(id) =
+            crate::db::get_media_id_by_external_id(pool, meta_id, Some(meta_type)).await?
     {
         return Ok(Some(id.0));
     }
@@ -773,10 +775,14 @@ async fn try_ensure_media_for_import(
         overrides.release_date,
     );
 
-    if meta.external_ids.is_empty()
+    if (meta.external_ids.is_empty() || matches!(mode, ImportMode::Checkpointed))
         && let Some((provider, ext_id)) = crate::scrapers::metadata::parse_import_meta_id(meta_id)
+        && !meta
+            .external_ids
+            .iter()
+            .any(|(p, id)| p == provider && id == &ext_id)
     {
-        meta.external_ids.push((provider.to_string(), ext_id));
+        meta.external_ids.insert(0, (provider.to_string(), ext_id));
     }
 
     if meta.adult {
@@ -916,8 +922,12 @@ fn dmm_import_meta_id(entry: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn dmm_candidate_has_external_id(candidate: &crate::db::media::MediaCandidate) -> bool {
-    candidate.imdb_id.is_some() || candidate.tmdb_id.is_some() || candidate.tvdb_id.is_some()
+fn dmm_candidate_id(candidate: &crate::db::media::MediaCandidate) -> Option<String> {
+    candidate
+        .imdb_id
+        .clone()
+        .or_else(|| candidate.tmdb_id.as_ref().map(|id| format!("tmdb:{id}")))
+        .or_else(|| candidate.tvdb_id.as_ref().map(|id| format!("tvdb:{id}")))
 }
 
 fn dmm_effective_year(parsed_year: Option<i32>, torrent_title: Option<&str>) -> Option<i32> {
@@ -977,15 +987,15 @@ async fn pick_best_dmm_db_candidate(
     effective_year: Option<i32>,
     media_type: &str,
     episode_number: Option<i32>,
-) -> Result<Option<crate::scrapers::SearchMeta>, sqlx::Error> {
-    let mut best: Option<(i32, crate::scrapers::SearchMeta)> = None;
+) -> Result<Option<(String, crate::scrapers::SearchMeta)>, sqlx::Error> {
+    let mut best: Option<(i32, String, crate::scrapers::SearchMeta)> = None;
 
     for candidate in
         crate::db::media::try_search_media_candidates(pool, media_type, title, None).await?
     {
-        if !dmm_candidate_has_external_id(&candidate) {
+        let Some(provider_id) = dmm_candidate_id(&candidate) else {
             continue;
-        }
+        };
         let akas = crate::db::media::try_load_aka_titles(pool, candidate.media_id).await?;
         if !is_valid_dmm_metadata_match(
             title,
@@ -1018,13 +1028,13 @@ async fn pick_best_dmm_db_candidate(
         };
         if best
             .as_ref()
-            .is_none_or(|(best_score, _)| score > *best_score)
+            .is_none_or(|(best_score, ..)| score > *best_score)
         {
-            best = Some((score, meta));
+            best = Some((score, provider_id, meta));
         }
     }
 
-    Ok(best.map(|(_, meta)| meta))
+    Ok(best.map(|(_, id, meta)| (id, meta)))
 }
 
 /// Resolve DMM hashlist metadata without creating title-only stubs.
@@ -1047,10 +1057,32 @@ pub async fn search_meta_for_dmm_hashlist(
     let media_type = if is_series { "series" } else { "movie" };
     let effective_year = dmm_effective_year(year, torrent_title);
 
-    if let Some(meta) =
+    if let Some((provider_id, meta)) =
         pick_best_dmm_db_candidate(pool, title, effective_year, media_type, episode_number).await?
     {
-        return Ok(Some(meta));
+        // A local match may come from a partial best-effort import too.
+        let repaired = try_ensure_media_for_import(
+            pool,
+            http,
+            &provider_id,
+            media_type,
+            tmdb_api_key,
+            tvdb_api_key,
+            ImportMediaOverrides {
+                title: Some(&meta.title),
+                year: meta.year,
+                poster: None,
+                background: None,
+                release_date: None,
+            },
+            None,
+            ImportMode::Checkpointed,
+        )
+        .await?;
+        return Ok(repaired.map(|id| crate::scrapers::SearchMeta {
+            media_id: crate::db::MediaId(id),
+            ..meta
+        }));
     }
 
     let matches = crate::scrapers::metadata::search_dmm_matches(
@@ -1661,9 +1693,33 @@ mod prefetch_tests {
             assert_eq!(count, 0);
         }
         let id = import().await.unwrap().unwrap();
+        sqlx::query("DELETE FROM media_image WHERE media_id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
         assert_eq!(import().await.unwrap(), Some(id));
         let linked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM media_external_id e JOIN media_image i USING(media_id) WHERE e.media_id=$1)")
             .bind(id).fetch_one(&pool).await.unwrap();
+        // Break only enrichment; public catalog results must retain the match.
+        sqlx::query("CREATE TEMP TABLE media_rating (unrelated int)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let search = |strict| {
+            crate::scrapers::metadata::search_import_db_matches(
+                &pool,
+                &title,
+                "movie",
+                Some(2002),
+                5,
+                strict,
+            )
+        };
+        let matches = search(false).await.unwrap();
+        assert_eq!(matches[0]["media_id"], id);
+        assert!(matches[0]["poster"].is_null());
+        assert!(search(true).await.is_err());
         sqlx::query("DELETE FROM media WHERE id=$1")
             .bind(id)
             .execute(&pool)

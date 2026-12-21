@@ -184,7 +184,7 @@ pub(super) async fn search_matches_by_title_single(
     if meta_type == "sports" {
         let mut results = Vec::new();
         for mut entry in
-            super::search_import_db_matches(pool, title, meta_type, year, limit).await?
+            super::search_import_db_matches(pool, title, meta_type, year, limit, strict).await?
         {
             tag_match(&mut entry, "database");
             results.push(entry);
@@ -217,7 +217,8 @@ pub(super) async fn search_matches_by_title_single(
     }
 
     if opts.include_catalog {
-        let matches = super::search_import_db_matches(pool, title, meta_type, year, limit).await;
+        let matches =
+            super::search_import_db_matches(pool, title, meta_type, year, limit, strict).await;
         let matches = if strict {
             matches?
         } else {

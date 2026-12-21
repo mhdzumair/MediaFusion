@@ -478,6 +478,7 @@ pub(super) async fn search_import_db_matches(
     meta_type: &str,
     year: Option<i32>,
     limit: usize,
+    strict: bool,
 ) -> Result<Vec<serde_json::Value>, sqlx::Error> {
     let Some(_) = crate::db::MediaType::from_wire(meta_type) else {
         return Ok(vec![]);
@@ -522,7 +523,12 @@ pub(super) async fn search_import_db_matches(
     }
 
     let media_ids: Vec<i32> = eligible.iter().map(|c| c.media_id.0).collect();
-    let details_by_id = load_import_db_match_details(pool, &media_ids).await?;
+    let details = load_import_db_match_details(pool, &media_ids).await;
+    let details_by_id = if strict {
+        details?
+    } else {
+        details.unwrap_or_default()
+    };
 
     for candidate in eligible {
         let id = candidate.media_id.0;

@@ -34,6 +34,7 @@ pub async fn upsert_series_episode(
         std::slice::from_ref(&season),
         false,
         None,
+        WritePolicy::BestEffort,
     )
     .await
 }
@@ -51,7 +52,14 @@ pub async fn store_media(
         resolve_existing_media(pool, meta).await?
     };
 
-    let media_id = write_media(&mut *pool.acquire().await?, existing, meta, &opts, false).await?;
+    let media_id = write_media(
+        &mut *pool.acquire().await?,
+        existing,
+        meta,
+        &opts,
+        WritePolicy::BestEffort,
+    )
+    .await?;
     if opts.nsfw_scan_on_import {
         let _ = crate::jobs::enqueue::enqueue_simple(
             pool,
@@ -74,9 +82,104 @@ pub(crate) async fn store_dmm_media(
 ) -> Result<MediaId, sqlx::Error> {
     let existing = resolve_existing_media(pool, meta).await?;
     let mut tx = pool.begin().await?;
-    let id = write_media(&mut tx, existing, meta, &StoreMediaOpts::default(), true).await?;
+    let id = write_media(
+        &mut tx,
+        existing,
+        meta,
+        &StoreMediaOpts::default(),
+        WritePolicy::Checkpointed,
+    )
+    .await?;
     tx.commit().await?;
     Ok(id)
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires migrated TEST_DATABASE_URL"]
+async fn dmm_rejects_optional_failures_but_standard_import_continues() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    sqlx::query("CREATE TEMP TABLE aka_title (LIKE public.aka_title INCLUDING ALL, CHECK(title <> 'Rejected'))")
+            .execute(&pool).await.unwrap();
+    sqlx::query(
+        "CREATE TEMP TABLE episode_image (LIKE public.episode_image INCLUDING ALL, CHECK(false))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut meta = NormalizedMetadata {
+        media_type: MediaType::Series,
+        title: format!("Fixture {}", uuid::Uuid::new_v4().simple()),
+        external_ids: vec![("tmdb".into(), uuid::Uuid::new_v4().to_string())],
+        aka_titles: ["Rejected", "Accepted"]
+            .map(|title| crate::db::NormalizedAkaTitle {
+                title: title.into(),
+                language_code: None,
+            })
+            .to_vec(),
+        seasons: vec![NormalizedSeason {
+            season_number: 1,
+            episodes: vec![
+                NormalizedEpisode {
+                    episode_number: 1,
+                    still_url: Some("https://example.org/still".into()),
+                    ..Default::default()
+                },
+                NormalizedEpisode {
+                    episode_number: 2,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let id = store_media(&pool, &meta, StoreMediaOpts::default())
+        .await
+        .unwrap();
+    let titles = crate::db::media::try_load_aka_titles(&pool, id)
+        .await
+        .unwrap();
+    assert_eq!(titles, ["Accepted"]);
+    let episodes: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM episode e JOIN season s ON s.id=e.season_id JOIN series_metadata m ON m.id=s.series_id WHERE m.media_id=$1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+    assert_eq!(episodes, 2);
+    for table in ["aka_title", "episode_image"] {
+        let err = store_dmm_media(&pool, &meta).await.unwrap_err();
+        assert_eq!(err.as_database_error().unwrap().table(), Some(table));
+        meta.aka_titles.clear();
+    }
+    sqlx::query("DELETE FROM media WHERE id=$1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WritePolicy {
+    BestEffort,
+    Checkpointed,
+}
+
+impl WritePolicy {
+    fn optional(self, result: Result<(), sqlx::Error>) -> Result<(), sqlx::Error> {
+        match result {
+            Err(e) if self == Self::BestEffort => {
+                warn!("Optional metadata write failed: {e}");
+                Ok(())
+            }
+            other => other,
+        }
+    }
 }
 
 async fn write_media(
@@ -84,32 +187,36 @@ async fn write_media(
     existing: Option<MediaId>,
     meta: &NormalizedMetadata,
     opts: &StoreMediaOpts,
-    strict: bool,
+    policy: WritePolicy,
 ) -> Result<MediaId, sqlx::Error> {
     let media_id = if let Some(media_id) = existing.filter(|id| id.0 > 0) {
-        upsert_media_row(conn, media_id, meta, opts).await?;
+        // A checkpointed retry repairs children without overwriting the
+        // existing title or visibility with defaults from a sparse match.
+        if policy == WritePolicy::BestEffort {
+            upsert_media_row(conn, media_id, meta, opts).await?;
+        }
         media_id
     } else {
         insert_media_row(conn, meta, opts).await?
     };
 
-    let child = |result: Result<(), sqlx::Error>| {
-        if !strict && let Err(e) = &result {
-            warn!(
-                "Optional metadata write failed for media {}: {e}",
-                media_id.0
-            );
-            return Ok(());
-        }
-        result
-    };
+    let child = |result| policy.optional(result);
     for (provider, id) in &meta.external_ids {
-        child(insert_external_id(conn, media_id.0, provider, id, strict).await)?;
+        child(
+            insert_external_id(
+                conn,
+                media_id.0,
+                provider,
+                id,
+                policy == WritePolicy::Checkpointed,
+            )
+            .await,
+        )?;
     }
     for genre in meta.genres.iter().filter(|g| !g.is_empty()) {
         child(insert_genre_link(conn, media_id.0, genre, meta.media_type).await)?;
     }
-    child(upsert_catalogs(conn, media_id.0, &meta.catalogs).await)?;
+    child(upsert_catalogs(conn, media_id.0, &meta.catalogs, policy).await)?;
     for (kind, url) in [
         ("poster", &meta.poster_url),
         ("background", &meta.backdrop_url),
@@ -119,13 +226,13 @@ async fn write_media(
             child(insert_primary_image(conn, media_id.0, kind, url).await)?;
         }
     }
-    child(upsert_cast(conn, media_id.0, &meta.cast).await)?;
-    child(upsert_crew(conn, media_id.0, &meta.crew).await)?;
-    child(upsert_trailers(conn, media_id.0, &meta.trailers).await)?;
-    child(upsert_aka_titles(conn, media_id.0, &meta.title, &meta.aka_titles).await)?;
-    child(upsert_keywords(conn, media_id.0, &meta.keywords).await)?;
-    child(upsert_ratings(conn, media_id.0, &meta.ratings).await)?;
-    child(upsert_certificates(conn, media_id.0, &meta.certificates).await)?;
+    child(upsert_cast(conn, media_id.0, &meta.cast, policy).await)?;
+    child(upsert_crew(conn, media_id.0, &meta.crew, policy).await)?;
+    child(upsert_trailers(conn, media_id.0, &meta.trailers, policy).await)?;
+    child(upsert_aka_titles(conn, media_id.0, &meta.title, &meta.aka_titles, policy).await)?;
+    child(upsert_keywords(conn, media_id.0, &meta.keywords, policy).await)?;
+    child(upsert_ratings(conn, media_id.0, &meta.ratings, policy).await)?;
+    child(upsert_certificates(conn, media_id.0, &meta.certificates, policy).await)?;
     child(upsert_country(conn, media_id, meta.country.as_deref()).await)?;
 
     if meta.media_type == MediaType::Series {
@@ -135,6 +242,7 @@ async fn write_media(
             &meta.seasons,
             opts.is_user_created,
             meta.network.as_deref(),
+            policy,
         )
         .await?;
     } else if meta.media_type == MediaType::Movie {
@@ -594,28 +702,35 @@ async fn upsert_catalogs(
     conn: &mut PgConnection,
     media_id: i32,
     catalogs: &[String],
+    policy: WritePolicy,
 ) -> Result<(), sqlx::Error> {
     for name in catalogs {
         if name.is_empty() {
             continue;
         }
-        let _ = sqlx::query(
-            "INSERT INTO catalog (name, display_name, is_system, display_order) \
+        policy.optional(
+            async {
+                sqlx::query(
+                    "INSERT INTO catalog (name, display_name, is_system, display_order) \
              VALUES ($1, $1, true, 0) ON CONFLICT (name) DO NOTHING",
-        )
-        .bind(name)
-        .execute(&mut *conn)
-        .await?;
+                )
+                .bind(name)
+                .execute(&mut *conn)
+                .await?;
 
-        let _ = sqlx::query(
-            "INSERT INTO media_catalog_link (media_id, catalog_id) \
+                let _ = sqlx::query(
+                    "INSERT INTO media_catalog_link (media_id, catalog_id) \
              SELECT $1, c.id FROM catalog c WHERE c.name = $2 \
              ON CONFLICT DO NOTHING",
-        )
-        .bind(media_id)
-        .bind(name)
-        .execute(&mut *conn)
-        .await?;
+                )
+                .bind(media_id)
+                .bind(name)
+                .execute(&mut *conn)
+                .await?;
+                Ok(())
+            }
+            .await,
+        )?;
     }
     Ok(())
 }
@@ -657,6 +772,7 @@ async fn upsert_series(
     seasons: &[NormalizedSeason],
     user_created_episodes: bool,
     network: Option<&str>,
+    policy: WritePolicy,
 ) -> Result<(), sqlx::Error> {
     let total_seasons = seasons.len() as i32;
     let total_episodes: i32 = seasons.iter().map(|s| s.episodes.len() as i32).sum();
@@ -681,7 +797,7 @@ async fn upsert_series(
     .await?;
 
     for season in seasons {
-        upsert_season(pool, series_id, season, user_created_episodes).await?;
+        upsert_season(pool, series_id, season, user_created_episodes, policy).await?;
     }
 
     sqlx::query(
@@ -709,6 +825,7 @@ async fn upsert_season(
     series_id: i32,
     season: &NormalizedSeason,
     user_created_episodes: bool,
+    policy: WritePolicy,
 ) -> Result<(), sqlx::Error> {
     let air_date = parse_release_date(season.air_date.as_deref());
     let episode_count = season.episodes.len() as i32;
@@ -735,7 +852,7 @@ async fn upsert_season(
     .await?;
 
     for ep in &season.episodes {
-        upsert_episode(pool, season_id, ep, user_created_episodes).await?;
+        upsert_episode(pool, season_id, ep, user_created_episodes, policy).await?;
     }
 
     sqlx::query(
@@ -755,6 +872,7 @@ async fn upsert_episode(
     season_id: i32,
     ep: &super::metadata_model::NormalizedEpisode,
     user_created: bool,
+    policy: WritePolicy,
 ) -> Result<(), sqlx::Error> {
     let air_date = parse_release_date(ep.air_date.as_deref());
     let title = if ep.title.is_empty() {
@@ -797,16 +915,19 @@ async fn upsert_episode(
     .await?;
 
     if let Some(ref still) = ep.still_url {
-        let _ = sqlx::query(
-            "INSERT INTO episode_image \
+        policy.optional(
+            sqlx::query(
+                "INSERT INTO episode_image \
              (episode_id, provider_id, image_type, url, is_primary) \
              VALUES ($1, 1, 'still', $2, true) \
              ON CONFLICT (episode_id, provider_id, image_type, url) DO NOTHING",
-        )
-        .bind(episode_id)
-        .bind(still)
-        .execute(pool)
-        .await?;
+            )
+            .bind(episode_id)
+            .bind(still)
+            .execute(pool)
+            .await
+            .map(|_| ()),
+        )?;
     }
 
     Ok(())
@@ -816,6 +937,7 @@ async fn upsert_cast(
     conn: &mut PgConnection,
     media_id: i32,
     cast: &[NormalizedCastMember],
+    policy: WritePolicy,
 ) -> Result<(), sqlx::Error> {
     if cast.is_empty() {
         return Ok(());
@@ -826,17 +948,23 @@ async fn upsert_cast(
         .await?;
 
     for member in cast {
-        let person_id = resolve_person_id(conn, member).await?;
-        let _ = sqlx::query(
-            "INSERT INTO media_cast (media_id, person_id, character, display_order) \
+        policy.optional(
+            async {
+                let person_id = resolve_person_id(conn, member).await?;
+                let _ = sqlx::query(
+                    "INSERT INTO media_cast (media_id, person_id, character, display_order) \
              VALUES ($1, $2, $3, $4)",
-        )
-        .bind(media_id)
-        .bind(person_id)
-        .bind(&member.character)
-        .bind(member.order)
-        .execute(&mut *conn)
-        .await?;
+                )
+                .bind(media_id)
+                .bind(person_id)
+                .bind(&member.character)
+                .bind(member.order)
+                .execute(&mut *conn)
+                .await?;
+                Ok(())
+            }
+            .await,
+        )?;
     }
     Ok(())
 }
@@ -891,6 +1019,7 @@ async fn upsert_trailers(
     conn: &mut PgConnection,
     media_id: i32,
     trailers: &[NormalizedTrailer],
+    policy: WritePolicy,
 ) -> Result<(), sqlx::Error> {
     if trailers.is_empty() {
         return Ok(());
@@ -901,8 +1030,9 @@ async fn upsert_trailers(
         .await?;
 
     for trailer in trailers {
-        let _ = sqlx::query(
-            r#"
+        policy.optional(
+            sqlx::query(
+                r#"
             INSERT INTO media_trailer (
                 media_id, video_key, site, name, trailer_type,
                 is_official, is_primary, size, created_at, updated_at
@@ -915,17 +1045,19 @@ async fn upsert_trailers(
                 is_primary = EXCLUDED.is_primary,
                 updated_at = NOW()
             "#,
-        )
-        .bind(media_id)
-        .bind(&trailer.video_key)
-        .bind(&trailer.site)
-        .bind(&trailer.name)
-        .bind(&trailer.trailer_type)
-        .bind(trailer.is_official)
-        .bind(trailer.is_primary)
-        .bind(trailer.size)
-        .execute(&mut *conn)
-        .await?;
+            )
+            .bind(media_id)
+            .bind(&trailer.video_key)
+            .bind(&trailer.site)
+            .bind(&trailer.name)
+            .bind(&trailer.trailer_type)
+            .bind(trailer.is_official)
+            .bind(trailer.is_primary)
+            .bind(trailer.size)
+            .execute(&mut *conn)
+            .await
+            .map(|_| ()),
+        )?;
     }
     Ok(())
 }
@@ -983,6 +1115,7 @@ async fn upsert_aka_titles(
     media_id: i32,
     primary_title: &str,
     aka_titles: &[super::metadata_model::NormalizedAkaTitle],
+    policy: WritePolicy,
 ) -> Result<(), sqlx::Error> {
     if aka_titles.is_empty() {
         return Ok(());
@@ -997,15 +1130,18 @@ async fn upsert_aka_titles(
         if aka.title.is_empty() || aka.title.to_ascii_lowercase() == primary {
             continue;
         }
-        let _ = sqlx::query(
-            "INSERT INTO aka_title (media_id, title, language_code) \
+        policy.optional(
+            sqlx::query(
+                "INSERT INTO aka_title (media_id, title, language_code) \
              VALUES ($1, $2, $3) ON CONFLICT (media_id, title) DO NOTHING",
-        )
-        .bind(media_id)
-        .bind(&aka.title)
-        .bind(&aka.language_code)
-        .execute(&mut *conn)
-        .await?;
+            )
+            .bind(media_id)
+            .bind(&aka.title)
+            .bind(&aka.language_code)
+            .execute(&mut *conn)
+            .await
+            .map(|_| ()),
+        )?;
     }
     Ok(())
 }
@@ -1014,6 +1150,7 @@ async fn upsert_keywords(
     conn: &mut PgConnection,
     media_id: i32,
     keywords: &[String],
+    policy: WritePolicy,
 ) -> Result<(), sqlx::Error> {
     if keywords.is_empty() {
         return Ok(());
@@ -1027,22 +1164,28 @@ async fn upsert_keywords(
         if keyword.is_empty() {
             continue;
         }
-        let kid: i32 = sqlx::query_scalar(
-            "INSERT INTO keyword (name) VALUES ($1) \
+        policy.optional(
+            async {
+                let kid: i32 = sqlx::query_scalar(
+                    "INSERT INTO keyword (name) VALUES ($1) \
              ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
              RETURNING id",
-        )
-        .bind(keyword)
-        .fetch_one(&mut *conn)
-        .await?;
-        let _ = sqlx::query(
-            "INSERT INTO media_keyword_link (media_id, keyword_id) \
+                )
+                .bind(keyword)
+                .fetch_one(&mut *conn)
+                .await?;
+                let _ = sqlx::query(
+                    "INSERT INTO media_keyword_link (media_id, keyword_id) \
                  VALUES ($1, $2) ON CONFLICT DO NOTHING",
-        )
-        .bind(media_id)
-        .bind(kid)
-        .execute(&mut *conn)
-        .await?;
+                )
+                .bind(media_id)
+                .bind(kid)
+                .execute(&mut *conn)
+                .await?;
+                Ok(())
+            }
+            .await,
+        )?;
     }
     Ok(())
 }
@@ -1070,6 +1213,7 @@ async fn upsert_ratings(
     conn: &mut PgConnection,
     media_id: i32,
     ratings: &[NormalizedRating],
+    policy: WritePolicy,
 ) -> Result<(), sqlx::Error> {
     for rating in ratings {
         if rating.rating <= 0.0 {
@@ -1079,9 +1223,11 @@ async fn upsert_ratings(
             "mal" | "kitsu" | "anilist" => 10.0,
             _ => 10.0,
         };
-        let provider_id = ensure_rating_provider(conn, &rating.provider, max).await?;
-        let _ = sqlx::query(
-            r#"
+        policy.optional(
+            async {
+                let provider_id = ensure_rating_provider(conn, &rating.provider, max).await?;
+                let _ = sqlx::query(
+                    r#"
             INSERT INTO media_rating (
                 media_id, rating_provider_id, rating, vote_count, rating_type,
                 fetched_at, updated_at
@@ -1092,14 +1238,18 @@ async fn upsert_ratings(
                 vote_count = COALESCE(EXCLUDED.vote_count, media_rating.vote_count),
                 updated_at = NOW()
             "#,
-        )
-        .bind(media_id)
-        .bind(provider_id)
-        .bind(rating.rating)
-        .bind(rating.vote_count)
-        .bind(&rating.rating_type)
-        .execute(&mut *conn)
-        .await?;
+                )
+                .bind(media_id)
+                .bind(provider_id)
+                .bind(rating.rating)
+                .bind(rating.vote_count)
+                .bind(&rating.rating_type)
+                .execute(&mut *conn)
+                .await?;
+                Ok(())
+            }
+            .await,
+        )?;
     }
     Ok(())
 }
@@ -1108,6 +1258,7 @@ async fn upsert_certificates(
     conn: &mut PgConnection,
     media_id: i32,
     certificates: &[String],
+    policy: WritePolicy,
 ) -> Result<(), sqlx::Error> {
     if certificates.is_empty() {
         return Ok(());
@@ -1121,22 +1272,28 @@ async fn upsert_certificates(
         if cert.is_empty() {
             continue;
         }
-        let cid: i32 = sqlx::query_scalar(
-            "INSERT INTO parental_certificate (name) VALUES ($1) \
+        policy.optional(
+            async {
+                let cid: i32 = sqlx::query_scalar(
+                    "INSERT INTO parental_certificate (name) VALUES ($1) \
              ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
              RETURNING id",
-        )
-        .bind(cert)
-        .fetch_one(&mut *conn)
-        .await?;
-        let _ = sqlx::query(
-            "INSERT INTO media_parental_certificate_link (media_id, certificate_id) \
+                )
+                .bind(cert)
+                .fetch_one(&mut *conn)
+                .await?;
+                let _ = sqlx::query(
+                    "INSERT INTO media_parental_certificate_link (media_id, certificate_id) \
                  VALUES ($1, $2) ON CONFLICT DO NOTHING",
-        )
-        .bind(media_id)
-        .bind(cid)
-        .execute(&mut *conn)
-        .await?;
+                )
+                .bind(media_id)
+                .bind(cid)
+                .execute(&mut *conn)
+                .await?;
+                Ok(())
+            }
+            .await,
+        )?;
     }
     Ok(())
 }
@@ -1145,6 +1302,7 @@ async fn upsert_crew(
     conn: &mut PgConnection,
     media_id: i32,
     crew: &[NormalizedCrewMember],
+    policy: WritePolicy,
 ) -> Result<(), sqlx::Error> {
     if crew.is_empty() {
         return Ok(());
@@ -1155,17 +1313,23 @@ async fn upsert_crew(
         .await?;
 
     for member in crew {
-        let person_id = resolve_crew_person_id(conn, member).await?;
-        let _ = sqlx::query(
-            "INSERT INTO media_crew (media_id, person_id, department, job) \
+        policy.optional(
+            async {
+                let person_id = resolve_crew_person_id(conn, member).await?;
+                let _ = sqlx::query(
+                    "INSERT INTO media_crew (media_id, person_id, department, job) \
              VALUES ($1, $2, $3, $4)",
-        )
-        .bind(media_id)
-        .bind(person_id)
-        .bind(&member.department)
-        .bind(&member.job)
-        .execute(&mut *conn)
-        .await?;
+                )
+                .bind(media_id)
+                .bind(person_id)
+                .bind(&member.department)
+                .bind(&member.job)
+                .execute(&mut *conn)
+                .await?;
+                Ok(())
+            }
+            .await,
+        )?;
     }
     Ok(())
 }
