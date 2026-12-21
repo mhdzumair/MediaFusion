@@ -1,5 +1,5 @@
 use chrono::NaiveDate;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tracing::{debug, warn};
 
 use super::metadata_model::{
@@ -28,7 +28,14 @@ pub async fn upsert_series_episode(
         }],
         ..Default::default()
     };
-    upsert_series(pool, media_id, std::slice::from_ref(&season), false, None).await
+    upsert_series(
+        &mut *pool.acquire().await?,
+        media_id,
+        std::slice::from_ref(&season),
+        false,
+        None,
+    )
+    .await
 }
 
 /// Idempotent find-or-create media + linked rows. On existing media, COALESCE-updates
@@ -38,47 +45,13 @@ pub async fn store_media(
     meta: &NormalizedMetadata,
     opts: StoreMediaOpts,
 ) -> Result<MediaId, sqlx::Error> {
-    let media_id = if let Some(id) = opts.existing_media_id {
-        id
+    let existing = if let Some(id) = opts.existing_media_id {
+        Some(id)
     } else {
-        resolve_existing_media(pool, meta)
-            .await?
-            .unwrap_or(MediaId(0))
+        resolve_existing_media(pool, meta).await?
     };
 
-    let media_id = if media_id.0 > 0 {
-        upsert_media_row(pool, media_id, meta, &opts).await?;
-        media_id
-    } else {
-        insert_media_row(pool, meta, &opts).await?
-    };
-
-    upsert_external_ids(pool, media_id, &meta.external_ids).await;
-    upsert_genres(pool, media_id.0, &meta.genres, meta.media_type).await;
-    upsert_catalogs(pool, media_id.0, &meta.catalogs).await;
-    upsert_images(pool, media_id.0, meta).await;
-    upsert_cast(pool, media_id.0, &meta.cast).await;
-    upsert_crew(pool, media_id.0, &meta.crew).await;
-    upsert_trailers(pool, media_id.0, &meta.trailers).await;
-    upsert_aka_titles(pool, media_id.0, &meta.title, &meta.aka_titles).await;
-    upsert_keywords(pool, media_id.0, &meta.keywords).await;
-    upsert_ratings(pool, media_id.0, &meta.ratings).await;
-    upsert_certificates(pool, media_id.0, &meta.certificates).await;
-    upsert_country(pool, media_id, meta.country.as_deref()).await;
-
-    if meta.media_type == MediaType::Series {
-        upsert_series(
-            pool,
-            media_id,
-            &meta.seasons,
-            opts.is_user_created,
-            meta.network.as_deref(),
-        )
-        .await?;
-    } else if meta.media_type == MediaType::Movie {
-        upsert_movie_metadata(pool, media_id, meta.budget, meta.revenue).await?;
-    }
-
+    let media_id = write_media(&mut *pool.acquire().await?, existing, meta, &opts, false).await?;
     if opts.nsfw_scan_on_import {
         let _ = crate::jobs::enqueue::enqueue_simple(
             pool,
@@ -91,6 +64,82 @@ pub async fn store_media(
         )
         .await;
     }
+    Ok(media_id)
+}
+
+/// A retry must never see a parent (or provider ID) left by a failed import.
+pub(crate) async fn store_dmm_media(
+    pool: &PgPool,
+    meta: &NormalizedMetadata,
+) -> Result<MediaId, sqlx::Error> {
+    let existing = resolve_existing_media(pool, meta).await?;
+    let mut tx = pool.begin().await?;
+    let id = write_media(&mut tx, existing, meta, &StoreMediaOpts::default(), true).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+async fn write_media(
+    conn: &mut PgConnection,
+    existing: Option<MediaId>,
+    meta: &NormalizedMetadata,
+    opts: &StoreMediaOpts,
+    strict: bool,
+) -> Result<MediaId, sqlx::Error> {
+    let media_id = if let Some(media_id) = existing.filter(|id| id.0 > 0) {
+        upsert_media_row(conn, media_id, meta, opts).await?;
+        media_id
+    } else {
+        insert_media_row(conn, meta, opts).await?
+    };
+
+    let child = |result: Result<(), sqlx::Error>| {
+        if !strict && let Err(e) = &result {
+            warn!(
+                "Optional metadata write failed for media {}: {e}",
+                media_id.0
+            );
+            return Ok(());
+        }
+        result
+    };
+    for (provider, id) in &meta.external_ids {
+        child(insert_external_id(conn, media_id.0, provider, id, strict).await)?;
+    }
+    for genre in meta.genres.iter().filter(|g| !g.is_empty()) {
+        child(insert_genre_link(conn, media_id.0, genre, meta.media_type).await)?;
+    }
+    child(upsert_catalogs(conn, media_id.0, &meta.catalogs).await)?;
+    for (kind, url) in [
+        ("poster", &meta.poster_url),
+        ("background", &meta.backdrop_url),
+        ("logo", &meta.logo_url),
+    ] {
+        if let Some(url) = url {
+            child(insert_primary_image(conn, media_id.0, kind, url).await)?;
+        }
+    }
+    child(upsert_cast(conn, media_id.0, &meta.cast).await)?;
+    child(upsert_crew(conn, media_id.0, &meta.crew).await)?;
+    child(upsert_trailers(conn, media_id.0, &meta.trailers).await)?;
+    child(upsert_aka_titles(conn, media_id.0, &meta.title, &meta.aka_titles).await)?;
+    child(upsert_keywords(conn, media_id.0, &meta.keywords).await)?;
+    child(upsert_ratings(conn, media_id.0, &meta.ratings).await)?;
+    child(upsert_certificates(conn, media_id.0, &meta.certificates).await)?;
+    child(upsert_country(conn, media_id, meta.country.as_deref()).await)?;
+
+    if meta.media_type == MediaType::Series {
+        upsert_series(
+            conn,
+            media_id,
+            &meta.seasons,
+            opts.is_user_created,
+            meta.network.as_deref(),
+        )
+        .await?;
+    } else if meta.media_type == MediaType::Movie {
+        upsert_movie_metadata(conn, media_id, meta.budget, meta.revenue).await?;
+    }
 
     Ok(media_id)
 }
@@ -102,8 +151,18 @@ pub async fn find_existing_media(
     title: &str,
     year: Option<i32>,
 ) -> Option<MediaId> {
-    let wire = media_type.as_wire();
+    try_find_existing_media(pool, media_type, title, year)
+        .await
+        .ok()
+        .flatten()
+}
 
+async fn try_find_existing_media(
+    pool: &PgPool,
+    media_type: MediaType,
+    title: &str,
+    year: Option<i32>,
+) -> Result<Option<MediaId>, sqlx::Error> {
     let row: Option<(i32,)> = if let Some(y) = year {
         sqlx::query_as(
             "SELECT id FROM media \
@@ -115,21 +174,17 @@ pub async fn find_existing_media(
         .bind(y)
         .bind(y - 1)
         .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
+        .await?
     } else {
         sqlx::query_as("SELECT id FROM media WHERE LOWER(title) = LOWER($1) AND type = $2 LIMIT 1")
             .bind(title)
             .bind(media_type)
             .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten()
+            .await?
     };
 
     if let Some((id,)) = row {
-        return Some(MediaId(id));
+        return Ok(Some(MediaId(id)));
     }
 
     // Year-aware fuzzy match: when a year is known, only match rows with a
@@ -145,9 +200,7 @@ pub async fn find_existing_media(
         .bind(title)
         .bind(y)
         .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
+        .await?
     } else {
         sqlx::query_as(
             "SELECT id, title FROM media \
@@ -157,9 +210,7 @@ pub async fn find_existing_media(
         .bind(media_type)
         .bind(title)
         .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
+        .await?
     };
 
     if let Some((id, existing_title)) = fuzzy
@@ -167,11 +218,10 @@ pub async fn find_existing_media(
             || crate::parser::series_identity::series_editions_match(title, &existing_title))
         && crate::parser::similarity_ratio(title, &existing_title) >= 70
     {
-        return Some(MediaId(id));
+        return Ok(Some(MediaId(id)));
     }
 
-    let _ = wire;
-    None
+    Ok(None)
 }
 
 async fn resolve_existing_media(
@@ -218,11 +268,11 @@ async fn resolve_existing_media(
         .await?;
         return Ok(id.map(MediaId));
     }
-    Ok(find_existing_media(pool, meta.media_type, &meta.title, meta.year).await)
+    try_find_existing_media(pool, meta.media_type, &meta.title, meta.year).await
 }
 
 async fn insert_media_row(
-    pool: &PgPool,
+    pool: &mut PgConnection,
     meta: &NormalizedMetadata,
     opts: &StoreMediaOpts,
 ) -> Result<MediaId, sqlx::Error> {
@@ -271,7 +321,7 @@ async fn insert_media_row(
 }
 
 async fn upsert_media_row(
-    pool: &PgPool,
+    pool: &mut PgConnection,
     media_id: MediaId,
     meta: &NormalizedMetadata,
     opts: &StoreMediaOpts,
@@ -333,10 +383,24 @@ fn parse_release_date(raw: Option<&str>) -> Option<NaiveDate> {
 }
 
 pub async fn store_external_id(pool: &PgPool, media_id: i32, provider: &str, external_id: &str) {
-    if external_id.is_empty() {
-        return;
+    if let Ok(mut conn) = pool.acquire().await
+        && let Err(e) = insert_external_id(&mut conn, media_id, provider, external_id, false).await
+    {
+        warn!("store_external_id({provider}, media_id={media_id}): {e}");
     }
-    if let Err(e) = sqlx::query(
+}
+
+async fn insert_external_id(
+    conn: &mut PgConnection,
+    media_id: i32,
+    provider: &str,
+    external_id: &str,
+    strict: bool,
+) -> Result<(), sqlx::Error> {
+    if external_id.is_empty() {
+        return Ok(());
+    }
+    let result = sqlx::query(
         "INSERT INTO media_external_id (media_id, provider, external_id, created_at) \
          VALUES ($1, $2, $3, NOW()) \
          ON CONFLICT DO NOTHING",
@@ -344,11 +408,20 @@ pub async fn store_external_id(pool: &PgPool, media_id: i32, provider: &str, ext
     .bind(media_id)
     .bind(provider)
     .bind(external_id)
-    .execute(pool)
-    .await
-    {
-        warn!("store_external_id({provider}, media_id={media_id}): {e}");
+    .execute(&mut *conn)
+    .await?;
+    if strict && result.rows_affected() == 0 {
+        // DO NOTHING is only success if this exact association already exists.
+        sqlx::query(
+            "SELECT 1 FROM media_external_id WHERE media_id=$1 AND provider=$2 AND external_id=$3",
+        )
+        .bind(media_id)
+        .bind(provider)
+        .bind(external_id)
+        .fetch_one(conn)
+        .await?;
     }
+    Ok(())
 }
 
 /// Assign an external ID to a media row, replacing any prior value for that provider.
@@ -422,34 +495,35 @@ pub async fn set_external_id_for_media(
     }
 }
 
-async fn upsert_external_ids(pool: &PgPool, media_id: MediaId, external_ids: &[(String, String)]) {
-    for (provider, ext_id) in external_ids {
-        store_external_id(pool, media_id.0, provider, ext_id).await;
+pub async fn link_genre(pool: &PgPool, media_id: i32, genre_name: &str, media_type: MediaType) {
+    if let Ok(mut conn) = pool.acquire().await {
+        let _ = insert_genre_link(&mut conn, media_id, genre_name, media_type).await;
     }
 }
 
-pub async fn link_genre(pool: &PgPool, media_id: i32, genre_name: &str, media_type: MediaType) {
+async fn insert_genre_link(
+    conn: &mut PgConnection,
+    media_id: i32,
+    genre_name: &str,
+    media_type: MediaType,
+) -> Result<(), sqlx::Error> {
     // INSERT ... DO NOTHING avoids the hot-row lock that DO UPDATE SET name=EXCLUDED.name
     // causes on high-concurrency ingests.  If the row already exists we fall through to SELECT.
     let genre_id: Option<i32> = sqlx::query_scalar(
         "INSERT INTO genre (name) VALUES ($1) ON CONFLICT (name) DO NOTHING RETURNING id",
     )
     .bind(genre_name)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
+    .fetch_optional(&mut *conn)
+    .await?;
 
     let genre_id = match genre_id {
         Some(id) => id,
-        None => match sqlx::query_scalar("SELECT id FROM genre WHERE name = $1")
-            .bind(genre_name)
-            .fetch_optional(pool)
-            .await
-        {
-            Ok(Some(id)) => id,
-            _ => return,
-        },
+        None => {
+            sqlx::query_scalar("SELECT id FROM genre WHERE name = $1")
+                .bind(genre_name)
+                .fetch_one(&mut *conn)
+                .await?
+        }
     };
 
     let _ = sqlx::query(
@@ -457,8 +531,8 @@ pub async fn link_genre(pool: &PgPool, media_id: i32, genre_name: &str, media_ty
     )
     .bind(media_id)
     .bind(genre_id)
-    .execute(pool)
-    .await;
+    .execute(&mut *conn)
+    .await?;
 
     // Register (genre, media_type) pairing. DO NOTHING preserves any admin is_hidden edits.
     let _ = sqlx::query(
@@ -467,16 +541,9 @@ pub async fn link_genre(pool: &PgPool, media_id: i32, genre_name: &str, media_ty
     )
     .bind(genre_id)
     .bind(media_type.as_wire())
-    .execute(pool)
-    .await;
-}
-
-async fn upsert_genres(pool: &PgPool, media_id: i32, genres: &[String], media_type: MediaType) {
-    for genre in genres {
-        if !genre.is_empty() {
-            link_genre(pool, media_id, genre, media_type).await;
-        }
-    }
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 pub async fn link_to_catalogs(pool: &PgPool, media_id: i32, catalog_ids: &[&str]) {
@@ -523,7 +590,11 @@ pub async fn replace_catalogs_for_media(pool: &PgPool, media_id: i32, catalog_na
     link_to_catalogs(pool, media_id, &refs).await;
 }
 
-async fn upsert_catalogs(pool: &PgPool, media_id: i32, catalogs: &[String]) {
+async fn upsert_catalogs(
+    conn: &mut PgConnection,
+    media_id: i32,
+    catalogs: &[String],
+) -> Result<(), sqlx::Error> {
     for name in catalogs {
         if name.is_empty() {
             continue;
@@ -533,8 +604,8 @@ async fn upsert_catalogs(pool: &PgPool, media_id: i32, catalogs: &[String]) {
              VALUES ($1, $1, true, 0) ON CONFLICT (name) DO NOTHING",
         )
         .bind(name)
-        .execute(pool)
-        .await;
+        .execute(&mut *conn)
+        .await?;
 
         let _ = sqlx::query(
             "INSERT INTO media_catalog_link (media_id, catalog_id) \
@@ -543,16 +614,30 @@ async fn upsert_catalogs(pool: &PgPool, media_id: i32, catalogs: &[String]) {
         )
         .bind(media_id)
         .bind(name)
-        .execute(pool)
-        .await;
+        .execute(&mut *conn)
+        .await?;
     }
+    Ok(())
 }
 
 pub async fn upsert_primary_image(pool: &PgPool, media_id: i32, image_type: &str, url: &str) {
-    if url.is_empty() {
-        return;
+    if let Ok(mut conn) = pool.acquire().await
+        && let Err(e) = insert_primary_image(&mut conn, media_id, image_type, url).await
+    {
+        warn!("upsert_primary_image({image_type}, media_id={media_id}): {e}");
     }
-    if let Err(e) = sqlx::query(
+}
+
+async fn insert_primary_image(
+    conn: &mut PgConnection,
+    media_id: i32,
+    image_type: &str,
+    url: &str,
+) -> Result<(), sqlx::Error> {
+    if url.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
         "INSERT INTO media_image \
          (media_id, provider_id, image_type, url, is_primary, display_order) \
          VALUES ($1, 1, $2, $3, true, 0) \
@@ -561,27 +646,13 @@ pub async fn upsert_primary_image(pool: &PgPool, media_id: i32, image_type: &str
     .bind(media_id)
     .bind(image_type)
     .bind(url)
-    .execute(pool)
-    .await
-    {
-        warn!("upsert_primary_image({image_type}, media_id={media_id}): {e}");
-    }
-}
-
-async fn upsert_images(pool: &PgPool, media_id: i32, meta: &NormalizedMetadata) {
-    if let Some(ref url) = meta.poster_url {
-        upsert_primary_image(pool, media_id, "poster", url).await;
-    }
-    if let Some(ref url) = meta.backdrop_url {
-        upsert_primary_image(pool, media_id, "background", url).await;
-    }
-    if let Some(ref url) = meta.logo_url {
-        upsert_primary_image(pool, media_id, "logo", url).await;
-    }
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 async fn upsert_series(
-    pool: &PgPool,
+    pool: &mut PgConnection,
     media_id: MediaId,
     seasons: &[NormalizedSeason],
     user_created_episodes: bool,
@@ -606,7 +677,7 @@ async fn upsert_series(
     .bind(total_seasons)
     .bind(total_episodes)
     .bind(network)
-    .fetch_one(pool)
+    .fetch_one(&mut *pool)
     .await?;
 
     for season in seasons {
@@ -634,7 +705,7 @@ async fn upsert_series(
 }
 
 async fn upsert_season(
-    pool: &PgPool,
+    pool: &mut PgConnection,
     series_id: i32,
     season: &NormalizedSeason,
     user_created_episodes: bool,
@@ -660,7 +731,7 @@ async fn upsert_season(
     .bind(&season.overview)
     .bind(air_date)
     .bind(episode_count)
-    .fetch_one(pool)
+    .fetch_one(&mut *pool)
     .await?;
 
     for ep in &season.episodes {
@@ -680,7 +751,7 @@ async fn upsert_season(
 }
 
 async fn upsert_episode(
-    pool: &PgPool,
+    pool: &mut PgConnection,
     season_id: i32,
     ep: &super::metadata_model::NormalizedEpisode,
     user_created: bool,
@@ -722,7 +793,7 @@ async fn upsert_episode(
     .bind(ep.tmdb_id)
     .bind(ep.tvdb_id)
     .bind(user_created)
-    .fetch_one(pool)
+    .fetch_one(&mut *pool)
     .await?;
 
     if let Some(ref still) = ep.still_url {
@@ -735,30 +806,27 @@ async fn upsert_episode(
         .bind(episode_id)
         .bind(still)
         .execute(pool)
-        .await;
+        .await?;
     }
 
     Ok(())
 }
 
-async fn upsert_cast(pool: &PgPool, media_id: i32, cast: &[NormalizedCastMember]) {
+async fn upsert_cast(
+    conn: &mut PgConnection,
+    media_id: i32,
+    cast: &[NormalizedCastMember],
+) -> Result<(), sqlx::Error> {
     if cast.is_empty() {
-        return;
+        return Ok(());
     }
-    if let Err(e) = sqlx::query("DELETE FROM media_cast WHERE media_id = $1")
+    sqlx::query("DELETE FROM media_cast WHERE media_id = $1")
         .bind(media_id)
-        .execute(pool)
-        .await
-    {
-        warn!("upsert_cast delete media_id={media_id}: {e}");
-        return;
-    }
+        .execute(&mut *conn)
+        .await?;
 
     for member in cast {
-        let person_id = resolve_person_id(pool, member).await;
-        let Some(person_id) = person_id else {
-            continue;
-        };
+        let person_id = resolve_person_id(conn, member).await?;
         let _ = sqlx::query(
             "INSERT INTO media_cast (media_id, person_id, character, display_order) \
              VALUES ($1, $2, $3, $4)",
@@ -767,12 +835,16 @@ async fn upsert_cast(pool: &PgPool, media_id: i32, cast: &[NormalizedCastMember]
         .bind(person_id)
         .bind(&member.character)
         .bind(member.order)
-        .execute(pool)
-        .await;
+        .execute(&mut *conn)
+        .await?;
     }
+    Ok(())
 }
 
-async fn resolve_person_id(pool: &PgPool, member: &NormalizedCastMember) -> Option<i32> {
+async fn resolve_person_id(
+    conn: &mut PgConnection,
+    member: &NormalizedCastMember,
+) -> Result<i32, sqlx::Error> {
     if let Some(tmdb_id) = member.tmdb_id {
         return sqlx::query_scalar(
             r#"
@@ -788,20 +860,18 @@ async fn resolve_person_id(pool: &PgPool, member: &NormalizedCastMember) -> Opti
         .bind(&member.name)
         .bind(tmdb_id)
         .bind(&member.profile_url)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten();
+        .fetch_one(conn)
+        .await;
     }
 
-    if let Ok(Some(id)) = sqlx::query_scalar(
+    if let Some(id) = sqlx::query_scalar(
         "SELECT id FROM person WHERE lower(name) = lower($1) ORDER BY id LIMIT 1",
     )
     .bind(&member.name)
-    .fetch_optional(pool)
-    .await
+    .fetch_optional(&mut *conn)
+    .await?
     {
-        return Some(id);
+        return Ok(id);
     }
 
     sqlx::query_scalar(
@@ -813,20 +883,22 @@ async fn resolve_person_id(pool: &PgPool, member: &NormalizedCastMember) -> Opti
     )
     .bind(&member.name)
     .bind(&member.profile_url)
-    .fetch_optional(pool)
+    .fetch_one(conn)
     .await
-    .ok()
-    .flatten()
 }
 
-async fn upsert_trailers(pool: &PgPool, media_id: i32, trailers: &[NormalizedTrailer]) {
+async fn upsert_trailers(
+    conn: &mut PgConnection,
+    media_id: i32,
+    trailers: &[NormalizedTrailer],
+) -> Result<(), sqlx::Error> {
     if trailers.is_empty() {
-        return;
+        return Ok(());
     }
     let _ = sqlx::query("DELETE FROM media_trailer WHERE media_id = $1")
         .bind(media_id)
-        .execute(pool)
-        .await;
+        .execute(&mut *conn)
+        .await?;
 
     for trailer in trailers {
         let _ = sqlx::query(
@@ -852,14 +924,19 @@ async fn upsert_trailers(pool: &PgPool, media_id: i32, trailers: &[NormalizedTra
         .bind(trailer.is_official)
         .bind(trailer.is_primary)
         .bind(trailer.size)
-        .execute(pool)
-        .await;
+        .execute(&mut *conn)
+        .await?;
     }
+    Ok(())
 }
 
-async fn upsert_country(pool: &PgPool, media_id: MediaId, country: Option<&str>) {
+async fn upsert_country(
+    conn: &mut PgConnection,
+    media_id: MediaId,
+    country: Option<&str>,
+) -> Result<(), sqlx::Error> {
     let Some(country) = country.filter(|c| !c.is_empty()) else {
-        return;
+        return Ok(());
     };
     let _ = sqlx::query(
         r#"
@@ -872,12 +949,13 @@ async fn upsert_country(pool: &PgPool, media_id: MediaId, country: Option<&str>)
     )
     .bind(media_id)
     .bind(country)
-    .execute(pool)
-    .await;
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 async fn upsert_movie_metadata(
-    pool: &PgPool,
+    pool: &mut PgConnection,
     media_id: MediaId,
     budget: Option<i64>,
     revenue: Option<i64>,
@@ -901,18 +979,18 @@ async fn upsert_movie_metadata(
 }
 
 async fn upsert_aka_titles(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     media_id: i32,
     primary_title: &str,
     aka_titles: &[super::metadata_model::NormalizedAkaTitle],
-) {
+) -> Result<(), sqlx::Error> {
     if aka_titles.is_empty() {
-        return;
+        return Ok(());
     }
     let _ = sqlx::query("DELETE FROM aka_title WHERE media_id = $1")
         .bind(media_id)
-        .execute(pool)
-        .await;
+        .execute(&mut *conn)
+        .await?;
 
     let primary = primary_title.to_ascii_lowercase();
     for aka in aka_titles {
@@ -926,49 +1004,54 @@ async fn upsert_aka_titles(
         .bind(media_id)
         .bind(&aka.title)
         .bind(&aka.language_code)
-        .execute(pool)
-        .await;
+        .execute(&mut *conn)
+        .await?;
     }
+    Ok(())
 }
 
-async fn upsert_keywords(pool: &PgPool, media_id: i32, keywords: &[String]) {
+async fn upsert_keywords(
+    conn: &mut PgConnection,
+    media_id: i32,
+    keywords: &[String],
+) -> Result<(), sqlx::Error> {
     if keywords.is_empty() {
-        return;
+        return Ok(());
     }
     let _ = sqlx::query("DELETE FROM media_keyword_link WHERE media_id = $1")
         .bind(media_id)
-        .execute(pool)
-        .await;
+        .execute(&mut *conn)
+        .await?;
 
     for keyword in keywords {
         if keyword.is_empty() {
             continue;
         }
-        let keyword_id: Option<i32> = sqlx::query_scalar(
+        let kid: i32 = sqlx::query_scalar(
             "INSERT INTO keyword (name) VALUES ($1) \
              ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
              RETURNING id",
         )
         .bind(keyword)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten();
-
-        if let Some(kid) = keyword_id {
-            let _ = sqlx::query(
-                "INSERT INTO media_keyword_link (media_id, keyword_id) \
+        .fetch_one(&mut *conn)
+        .await?;
+        let _ = sqlx::query(
+            "INSERT INTO media_keyword_link (media_id, keyword_id) \
                  VALUES ($1, $2) ON CONFLICT DO NOTHING",
-            )
-            .bind(media_id)
-            .bind(kid)
-            .execute(pool)
-            .await;
-        }
+        )
+        .bind(media_id)
+        .bind(kid)
+        .execute(&mut *conn)
+        .await?;
     }
+    Ok(())
 }
 
-async fn ensure_rating_provider(pool: &PgPool, name: &str, max_rating: f64) -> Option<i32> {
+async fn ensure_rating_provider(
+    conn: &mut PgConnection,
+    name: &str,
+    max_rating: f64,
+) -> Result<i32, sqlx::Error> {
     sqlx::query_scalar(
         r#"
         INSERT INTO rating_provider (name, display_name, max_rating, is_percentage, is_active, display_order)
@@ -979,13 +1062,15 @@ async fn ensure_rating_provider(pool: &PgPool, name: &str, max_rating: f64) -> O
     )
     .bind(name)
     .bind(max_rating)
-    .fetch_optional(pool)
+    .fetch_one(conn)
     .await
-    .ok()
-    .flatten()
 }
 
-async fn upsert_ratings(pool: &PgPool, media_id: i32, ratings: &[NormalizedRating]) {
+async fn upsert_ratings(
+    conn: &mut PgConnection,
+    media_id: i32,
+    ratings: &[NormalizedRating],
+) -> Result<(), sqlx::Error> {
     for rating in ratings {
         if rating.rating <= 0.0 {
             continue;
@@ -994,9 +1079,7 @@ async fn upsert_ratings(pool: &PgPool, media_id: i32, ratings: &[NormalizedRatin
             "mal" | "kitsu" | "anilist" => 10.0,
             _ => 10.0,
         };
-        let Some(provider_id) = ensure_rating_provider(pool, &rating.provider, max).await else {
-            continue;
-        };
+        let provider_id = ensure_rating_provider(conn, &rating.provider, max).await?;
         let _ = sqlx::query(
             r#"
             INSERT INTO media_rating (
@@ -1015,66 +1098,64 @@ async fn upsert_ratings(pool: &PgPool, media_id: i32, ratings: &[NormalizedRatin
         .bind(rating.rating)
         .bind(rating.vote_count)
         .bind(&rating.rating_type)
-        .execute(pool)
-        .await;
+        .execute(&mut *conn)
+        .await?;
     }
+    Ok(())
 }
 
-async fn upsert_certificates(pool: &PgPool, media_id: i32, certificates: &[String]) {
+async fn upsert_certificates(
+    conn: &mut PgConnection,
+    media_id: i32,
+    certificates: &[String],
+) -> Result<(), sqlx::Error> {
     if certificates.is_empty() {
-        return;
+        return Ok(());
     }
     let _ = sqlx::query("DELETE FROM media_parental_certificate_link WHERE media_id = $1")
         .bind(media_id)
-        .execute(pool)
-        .await;
+        .execute(&mut *conn)
+        .await?;
 
     for cert in certificates {
         if cert.is_empty() {
             continue;
         }
-        let cert_id: Option<i32> = sqlx::query_scalar(
+        let cid: i32 = sqlx::query_scalar(
             "INSERT INTO parental_certificate (name) VALUES ($1) \
              ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
              RETURNING id",
         )
         .bind(cert)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten();
-
-        if let Some(cid) = cert_id {
-            let _ = sqlx::query(
-                "INSERT INTO media_parental_certificate_link (media_id, certificate_id) \
+        .fetch_one(&mut *conn)
+        .await?;
+        let _ = sqlx::query(
+            "INSERT INTO media_parental_certificate_link (media_id, certificate_id) \
                  VALUES ($1, $2) ON CONFLICT DO NOTHING",
-            )
-            .bind(media_id)
-            .bind(cid)
-            .execute(pool)
-            .await;
-        }
+        )
+        .bind(media_id)
+        .bind(cid)
+        .execute(&mut *conn)
+        .await?;
     }
+    Ok(())
 }
 
-async fn upsert_crew(pool: &PgPool, media_id: i32, crew: &[NormalizedCrewMember]) {
+async fn upsert_crew(
+    conn: &mut PgConnection,
+    media_id: i32,
+    crew: &[NormalizedCrewMember],
+) -> Result<(), sqlx::Error> {
     if crew.is_empty() {
-        return;
+        return Ok(());
     }
-    if let Err(e) = sqlx::query("DELETE FROM media_crew WHERE media_id = $1")
+    sqlx::query("DELETE FROM media_crew WHERE media_id = $1")
         .bind(media_id)
-        .execute(pool)
-        .await
-    {
-        warn!("upsert_crew delete media_id={media_id}: {e}");
-        return;
-    }
+        .execute(&mut *conn)
+        .await?;
 
     for member in crew {
-        let person_id = resolve_crew_person_id(pool, member).await;
-        let Some(person_id) = person_id else {
-            continue;
-        };
+        let person_id = resolve_crew_person_id(conn, member).await?;
         let _ = sqlx::query(
             "INSERT INTO media_crew (media_id, person_id, department, job) \
              VALUES ($1, $2, $3, $4)",
@@ -1083,12 +1164,16 @@ async fn upsert_crew(pool: &PgPool, media_id: i32, crew: &[NormalizedCrewMember]
         .bind(person_id)
         .bind(&member.department)
         .bind(&member.job)
-        .execute(pool)
-        .await;
+        .execute(&mut *conn)
+        .await?;
     }
+    Ok(())
 }
 
-async fn resolve_crew_person_id(pool: &PgPool, member: &NormalizedCrewMember) -> Option<i32> {
+async fn resolve_crew_person_id(
+    conn: &mut PgConnection,
+    member: &NormalizedCrewMember,
+) -> Result<i32, sqlx::Error> {
     if let Some(tmdb_id) = member.tmdb_id {
         return sqlx::query_scalar(
             r#"
@@ -1104,29 +1189,27 @@ async fn resolve_crew_person_id(pool: &PgPool, member: &NormalizedCrewMember) ->
         .bind(&member.name)
         .bind(tmdb_id)
         .bind(&member.profile_url)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten();
+        .fetch_one(conn)
+        .await;
     }
 
     if let Some(ref imdb_id) = member.imdb_id
-        && let Ok(Some(id)) = sqlx::query_scalar("SELECT id FROM person WHERE imdb_id = $1 LIMIT 1")
+        && let Some(id) = sqlx::query_scalar("SELECT id FROM person WHERE imdb_id = $1 LIMIT 1")
             .bind(imdb_id)
-            .fetch_optional(pool)
-            .await
+            .fetch_optional(&mut *conn)
+            .await?
     {
-        return Some(id);
+        return Ok(id);
     }
 
-    if let Ok(Some(id)) = sqlx::query_scalar(
+    if let Some(id) = sqlx::query_scalar(
         "SELECT id FROM person WHERE lower(name) = lower($1) ORDER BY id LIMIT 1",
     )
     .bind(&member.name)
-    .fetch_optional(pool)
-    .await
+    .fetch_optional(&mut *conn)
+    .await?
     {
-        return Some(id);
+        return Ok(id);
     }
 
     sqlx::query_scalar(
@@ -1138,8 +1221,6 @@ async fn resolve_crew_person_id(pool: &PgPool, member: &NormalizedCrewMember) ->
     )
     .bind(&member.name)
     .bind(&member.profile_url)
-    .fetch_optional(pool)
+    .fetch_one(conn)
     .await
-    .ok()
-    .flatten()
 }

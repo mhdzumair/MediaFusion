@@ -142,9 +142,17 @@ async fn search_matches_by_title(
             let mut sub_opts = opts.clone();
             sub_opts.media_type = mt;
             sub_opts.limit = per_type_limit;
-            for entry in
-                search_matches_by_title_single(http, pool, title, year, &sub_opts, per_type_limit)
-                    .await
+            for entry in search_matches_by_title_single(
+                http,
+                pool,
+                title,
+                year,
+                &sub_opts,
+                per_type_limit,
+                false,
+            )
+            .await
+            .unwrap_or_default()
             {
                 if push_unique(&mut combined, &mut seen, entry) && combined.len() >= limit {
                     return combined;
@@ -157,27 +165,31 @@ async fn search_matches_by_title(
         return combined;
     }
 
-    search_matches_by_title_single(http, pool, title, year, opts, limit).await
+    search_matches_by_title_single(http, pool, title, year, opts, limit, false)
+        .await
+        .unwrap_or_default()
 }
 
-async fn search_matches_by_title_single(
+pub(super) async fn search_matches_by_title_single(
     http: &reqwest::Client,
     pool: &PgPool,
     title: &str,
     year: Option<i32>,
     opts: &MediaMatchSearchOptions<'_>,
     limit: usize,
-) -> Vec<Value> {
+    strict: bool,
+) -> Result<Vec<Value>, sqlx::Error> {
     let meta_type = normalize_meta_type(opts.media_type);
 
     if meta_type == "sports" {
         let mut results = Vec::new();
-        for mut entry in super::search_import_db_matches(pool, title, meta_type, year, limit).await
+        for mut entry in
+            super::search_import_db_matches(pool, title, meta_type, year, limit).await?
         {
             tag_match(&mut entry, "database");
             results.push(entry);
         }
-        return results;
+        return Ok(results);
     }
 
     let mut seen = HashSet::new();
@@ -199,24 +211,29 @@ async fn search_matches_by_title_single(
             tag_match(&mut entry, "database");
             push_unique(&mut results, &mut seen, entry);
             if results.len() >= limit {
-                return results;
+                return Ok(results);
             }
         }
     }
 
     if opts.include_catalog {
-        for mut entry in super::search_import_db_matches(pool, title, meta_type, year, limit).await
-        {
+        let matches = super::search_import_db_matches(pool, title, meta_type, year, limit).await;
+        let matches = if strict {
+            matches?
+        } else {
+            matches.unwrap_or_default()
+        };
+        for mut entry in matches {
             tag_match(&mut entry, "database");
             push_unique(&mut results, &mut seen, entry);
             if results.len() >= limit {
-                return results;
+                return Ok(results);
             }
         }
     }
 
     if !opts.include_external || results.len() >= limit {
-        return results;
+        return Ok(results);
     }
 
     append_external_title_matches(
@@ -231,7 +248,7 @@ async fn search_matches_by_title_single(
         &mut seen,
     )
     .await;
-    results
+    Ok(results)
 }
 
 async fn append_external_title_matches(

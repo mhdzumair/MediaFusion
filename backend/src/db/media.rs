@@ -27,8 +27,22 @@ pub async fn search_media_candidates(
     title: &str,
     year: Option<i32>,
 ) -> Vec<MediaCandidate> {
+    try_search_media_candidates(pool, media_type, title, year)
+        .await
+        .unwrap_or_else(|e| {
+            warn!("search_media_candidates title={title}: {e}");
+            vec![]
+        })
+}
+
+pub(crate) async fn try_search_media_candidates(
+    pool: &PgPool,
+    media_type: &str,
+    title: &str,
+    year: Option<i32>,
+) -> Result<Vec<MediaCandidate>, sqlx::Error> {
     let Some(mt) = MediaType::from_wire(media_type) else {
-        return vec![];
+        return Ok(vec![]);
     };
 
     sqlx::query_as::<_, MediaCandidate>(
@@ -81,22 +95,26 @@ pub async fn search_media_candidates(
     .bind(year)
     .fetch_all(pool)
     .await
-    .unwrap_or_else(|e| {
-        warn!("search_media_candidates title={title}: {e}");
-        vec![]
-    })
 }
 
 /// Load alternate titles for metadata matching (e.g. IMDB AKAs).
 pub async fn load_aka_titles(pool: &PgPool, media_id: MediaId) -> Vec<String> {
-    sqlx::query_scalar("SELECT title FROM aka_title WHERE media_id = $1")
-        .bind(media_id)
-        .fetch_all(pool)
+    try_load_aka_titles(pool, media_id)
         .await
         .unwrap_or_else(|e| {
             warn!("load_aka_titles media_id={media_id}: {e}");
             vec![]
         })
+}
+
+pub(crate) async fn try_load_aka_titles(
+    pool: &PgPool,
+    media_id: MediaId,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT title FROM aka_title WHERE media_id = $1")
+        .bind(media_id)
+        .fetch_all(pool)
+        .await
 }
 
 /// Limit extra requests to identified anime/donghua. Prefer romanized and

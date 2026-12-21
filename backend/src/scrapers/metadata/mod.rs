@@ -331,23 +331,71 @@ pub async fn search_import_matches(
     search_media_matches(
         http,
         pool,
-        MediaMatchSearchOptions {
-            title: Some(title),
+        import_options(
+            title,
             year,
-            external_id: None,
-            media_type: meta_type,
-            limit: IMPORT_SEARCH_LIMIT,
-            user_id: None,
-            include_user_content: false,
-            include_official: true,
-            include_catalog: true,
-            include_external: true,
+            meta_type,
             tmdb_api_key,
             tvdb_api_key,
             cinemeta_fallback_enabled,
-        },
+        ),
     )
     .await
+}
+
+pub(super) async fn search_dmm_matches(
+    http: &reqwest::Client,
+    pool: &PgPool,
+    title: &str,
+    year: Option<i32>,
+    meta_type: &str,
+    tmdb_api_key: Option<&str>,
+    tvdb_api_key: Option<&str>,
+    cinemeta_fallback_enabled: bool,
+) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+    let opts = import_options(
+        title,
+        year,
+        meta_type,
+        tmdb_api_key,
+        tvdb_api_key,
+        cinemeta_fallback_enabled,
+    );
+    match_search::search_matches_by_title_single(
+        http,
+        pool,
+        title,
+        year,
+        &opts,
+        IMPORT_SEARCH_LIMIT,
+        true,
+    )
+    .await
+}
+
+fn import_options<'a>(
+    title: &'a str,
+    year: Option<i32>,
+    meta_type: &'a str,
+    tmdb_api_key: Option<&'a str>,
+    tvdb_api_key: Option<&'a str>,
+    cinemeta_fallback_enabled: bool,
+) -> MediaMatchSearchOptions<'a> {
+    MediaMatchSearchOptions {
+        title: Some(title),
+        year,
+        external_id: None,
+        media_type: meta_type,
+        limit: IMPORT_SEARCH_LIMIT,
+        user_id: None,
+        include_user_content: false,
+        include_official: true,
+        include_catalog: true,
+        include_external: true,
+        tmdb_api_key,
+        tvdb_api_key,
+        cinemeta_fallback_enabled,
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -365,9 +413,9 @@ struct ImportDbMatchDetails {
 async fn load_import_db_match_details(
     pool: &PgPool,
     media_ids: &[i32],
-) -> std::collections::HashMap<i32, ImportDbMatchDetails> {
+) -> Result<std::collections::HashMap<i32, ImportDbMatchDetails>, sqlx::Error> {
     if media_ids.is_empty() {
-        return std::collections::HashMap::new();
+        return Ok(std::collections::HashMap::new());
     }
 
     let rows: Vec<ImportDbMatchDetails> = sqlx::query_as(
@@ -409,10 +457,9 @@ async fn load_import_db_match_details(
     )
     .bind(media_ids)
     .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    .await?;
 
-    rows.into_iter().map(|row| (row.media_id, row)).collect()
+    Ok(rows.into_iter().map(|row| (row.media_id, row)).collect())
 }
 
 fn runtime_label(minutes: Option<i32>) -> Option<String> {
@@ -431,9 +478,9 @@ pub(super) async fn search_import_db_matches(
     meta_type: &str,
     year: Option<i32>,
     limit: usize,
-) -> Vec<serde_json::Value> {
+) -> Result<Vec<serde_json::Value>, sqlx::Error> {
     let Some(_) = crate::db::MediaType::from_wire(meta_type) else {
-        return vec![];
+        return Ok(vec![]);
     };
 
     let media_type = if meta_type == "series" {
@@ -442,7 +489,8 @@ pub(super) async fn search_import_db_matches(
         "movie"
     };
 
-    let candidates = crate::db::search_media_candidates(pool, media_type, title, year).await;
+    let candidates =
+        crate::db::media::try_search_media_candidates(pool, media_type, title, year).await?;
     let mut results = Vec::with_capacity(candidates.len().min(limit));
     let mut eligible = Vec::new();
 
@@ -474,7 +522,7 @@ pub(super) async fn search_import_db_matches(
     }
 
     let media_ids: Vec<i32> = eligible.iter().map(|c| c.media_id.0).collect();
-    let details_by_id = load_import_db_match_details(pool, &media_ids).await;
+    let details_by_id = load_import_db_match_details(pool, &media_ids).await?;
 
     for candidate in eligible {
         let id = candidate.media_id.0;
@@ -513,7 +561,7 @@ pub(super) async fn search_import_db_matches(
             "runtime": details.and_then(|d| runtime_label(d.runtime_minutes)),
         }));
     }
-    results
+    Ok(results)
 }
 
 pub(super) async fn build_db_match_from_media_id(
@@ -569,7 +617,9 @@ pub(super) async fn build_db_match_from_media_id(
         .or_else(|| mal_id.as_ref().map(|t| format!("mal:{t}")))
         .unwrap_or_else(|| format!("media:{media_id}"));
 
-    let details_by_id = load_import_db_match_details(pool, &[media_id]).await;
+    let details_by_id = load_import_db_match_details(pool, &[media_id])
+        .await
+        .unwrap_or_default();
     let details = details_by_id.get(&media_id);
 
     let mut entry = json!({
