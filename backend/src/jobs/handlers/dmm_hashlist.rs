@@ -6,11 +6,10 @@
 ///   1. Bootstrap from the latest N commits, then compare from the saved SHA.
 ///   2. Process the oldest pending commits first, up to the configured limit.
 ///   3. For each new commit, iterate its changed HTML and stored list files.
-///      - Skip file blobs already in `dmm_hashlist_scraper:processed_file_shas`.
 ///      - Fetch the raw file, extract the DMM iframe hash fragment, decompress
 ///        the LZString-encoded JSON payload, and store new torrent_stream rows.
-///      - Mark blob SHA as processed.
-///   4. Advance the checkpoint after each completed commit.
+///      - Mark the resolved payload digest as processed.
+///   4. Save progress per commit and advance the base only at the pinned head.
 ///
 /// Backfill pass (optional, walks parents of the oldest known commit):
 ///   Uses `dmm_hashlist_scraper:backfill_next_commit_sha`.
@@ -18,9 +17,11 @@
 /// GitHub repo settings come from `AppConfig` (`DMM_HASHLIST_*`, optional
 /// `DMM_HASHLIST_GITHUB_TOKEN` / `GITHUB_TOKEN` for authenticated API access).
 use async_trait::async_trait;
-use fred::prelude::{HashesInterface, KeysInterface, SetsInterface};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use fred::prelude::{HashesInterface, KeysInterface, LuaInterface, SetsInterface};
 use once_cell::sync::Lazy;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::config::AppConfig;
@@ -38,7 +39,7 @@ use crate::{
 // ─── Redis key constants (must match Python side) ─────────────────────────────
 
 const LATEST_SHA_KEY: &str = "dmm_hashlist_scraper:latest_commit_sha";
-const INITIAL_SHA_KEY: &str = "dmm_hashlist_scraper:initial_commit_sha";
+const CURSOR_KEY: &str = "dmm_hashlist_scraper:incremental_cursor";
 const OFFSETS_KEY: &str = "dmm_hashlist_scraper:file_offsets";
 const BACKFILL_SHA_KEY: &str = "dmm_hashlist_scraper:backfill_next_commit_sha";
 const PROCESSED_FILES_KEY: &str = "dmm_hashlist_scraper:processed_file_shas";
@@ -49,12 +50,8 @@ const FULL_INGEST_MAX_ITERATIONS: usize = 200;
 
 // ─── Regex ────────────────────────────────────────────────────────────────────
 
-/// Extracts the base64url-encoded LZString payload from the DMM iframe wrapper.
-/// `<iframe src="https://debridmediamanager.com/hashlist#{payload}"></iframe>`
-static IFRAME_FRAG_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<iframe\b[^>]*\bsrc=["']https://debridmediamanager\.com/hashlist#([^"']+)["']"#)
-        .expect("iframe fragment regex")
-});
+static IFRAME: Lazy<scraper::Selector> =
+    Lazy::new(|| scraper::Selector::parse("iframe[src]").expect("iframe selector"));
 
 static INFO_HASH_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[0-9a-fA-F]{40}$").expect("info hash regex"));
@@ -173,25 +170,59 @@ struct HashlistEntry {
 }
 
 fn extract_hash_fragment(html: &str) -> Option<String> {
-    let caps = IFRAME_FRAG_RE.captures(html)?;
-    Some(caps[1].to_string())
+    let doc = scraper::Html::parse_document(html);
+    doc.select(&IFRAME).find_map(|frame| {
+        let src = frame.value().attr("src")?.trim();
+        let rest = src.strip_prefix("https://debridmediamanager.com/hashlist")?;
+        if rest.is_empty() {
+            return Some(String::new());
+        }
+        rest.strip_prefix('#').map(str::to_owned)
+    })
+}
+
+fn raw_url(root: &str, path: &str) -> Result<reqwest::Url, JobError> {
+    let mut url =
+        reqwest::Url::parse(root).map_err(|_| JobError::other("Invalid DMM repository URL"))?;
+    url.path_segments_mut()
+        .map_err(|_| JobError::other("Invalid raw URL"))?
+        .extend(path.split('/'));
+    Ok(url)
+}
+
+struct Payload {
+    key: String,
+    entries: Vec<HashlistEntry>,
 }
 
 async fn resolve_payload(
     http: &reqwest::Client,
     root: &str,
     token: Option<&str>,
+    file_path: &str,
     mut text: String,
-) -> Result<Vec<HashlistEntry>, JobError> {
+) -> Result<Option<Payload>, JobError> {
     let mut visited = std::collections::HashSet::new();
     loop {
-        let fragment = if text.trim_start().starts_with('<') {
+        let fragment = if visited.is_empty() && file_path.ends_with(".html") {
+            let Some(fragment) = extract_hash_fragment(&text) else {
+                return Ok(None); // unrelated page, e.g. a repository index
+            };
+            fragment
+        } else if text.trim_start().starts_with('<') {
             extract_hash_fragment(&text).ok_or_else(|| JobError::other("Missing DMM iframe"))?
         } else {
             text
         };
-        let Some(id) = fragment.trim().strip_prefix("id=") else {
-            return decode_hashlist_payload(fragment.trim());
+        let fragment = fragment.trim();
+        let Some(id) = fragment.strip_prefix("id=") else {
+            if fragment.is_empty() {
+                return Err(JobError::other("Empty DMM fragment"));
+            }
+            return Ok(Some(Payload {
+                key: URL_SAFE_NO_PAD.encode(Sha256::digest(fragment.as_bytes())),
+                entries: decode_hashlist_payload(fragment)?,
+            }));
         };
         let uuid = uuid::Uuid::parse_str(id).map_err(|_| JobError::other("Invalid DMM list ID"))?;
         if !uuid.to_string().eq_ignore_ascii_case(id) || !visited.insert(uuid) || visited.len() > 3
@@ -336,16 +367,7 @@ async fn store_torrent_stream(
     cinemeta_fallback: bool,
     keyword_filters: &KeywordFilterCache,
 ) -> Result<bool, sqlx::Error> {
-    let existing: Option<(i32,)> =
-        sqlx::query_as("SELECT stream_id FROM torrent_stream WHERE info_hash = $1")
-            .bind(&entry.info_hash)
-            .fetch_optional(pool)
-            .await?;
-
-    if existing.is_some() {
-        return Ok(false);
-    }
-
+    // An existing hash may still need its media link repaired by the store.
     if keyword_filters.matches_blocked_keyword(&entry.filename) {
         return Ok(false);
     }
@@ -372,7 +394,7 @@ async fn store_torrent_stream(
         Some(entry.filename.as_str()),
         parsed.episodes.first().copied(),
     )
-    .await
+    .await?
     else {
         return Ok(false);
     };
@@ -466,6 +488,20 @@ where
     Ok(created)
 }
 
+fn check_file_count(count: usize) -> Result<(), JobError> {
+    if count >= 3000 {
+        return Err(JobError::other(
+            "GitHub's 3000-file commit limit reached; refusing to checkpoint a potentially truncated diff",
+        ));
+    }
+    Ok(())
+}
+
+const COMPLETE_FILE: &str = r#"
+    redis.call('HDEL', KEYS[2], ARGV[1])
+    return redis.call('SADD', KEYS[1], ARGV[1])
+"#;
+
 async fn process_commit(
     ctx: &JobCtx,
     http: &reqwest::Client,
@@ -499,6 +535,7 @@ async fn process_commit(
         .ok_or_else(|| JobError::other("Missing commit files"))?
         .clone();
     while !files.is_empty() && files.len().is_multiple_of(100) {
+        check_file_count(files.len())?;
         let page = files.len() / 100 + 1;
         let data = github_get_json(
             http,
@@ -514,6 +551,7 @@ async fn process_commit(
             break;
         }
     }
+    check_file_count(files.len())?;
     let root = format!(
         "https://raw.githubusercontent.com/{}/{}/{commit_sha}",
         app_cfg.dmm_hashlist_repo_owner, app_cfg.dmm_hashlist_repo_name
@@ -521,11 +559,6 @@ async fn process_commit(
 
     let mut files_processed = 0usize;
     let mut streams_created = 0usize;
-    let changed_paths: std::collections::HashSet<_> = files
-        .iter()
-        .filter(|file| file["status"] != "removed")
-        .filter_map(|file| file["filename"].as_str())
-        .collect();
 
     for file_data in &files {
         let file_path = match file_data.get("filename").and_then(|v| v.as_str()) {
@@ -540,33 +573,25 @@ async fn process_commit(
             continue;
         }
 
-        let blob_sha = file_data["sha"]
-            .as_str()
-            .ok_or_else(|| JobError::other("Missing DMM blob SHA"))?;
-
-        // Check if already processed
+        let url = raw_url(&root, file_path)?;
+        let text = github_get_text(http, url.as_str(), github_token).await?;
+        let Some(Payload { key, entries }) =
+            resolve_payload(http, &root, github_token, file_path, text).await?
+        else {
+            continue;
+        };
+        // An unchanged wrapper can point to a different list in another revision.
+        let payload_key = key.as_str();
         if redis
-            .sismember::<bool, _, _>(PROCESSED_FILES_KEY, blob_sha)
+            .sismember::<bool, _, _>(PROCESSED_FILES_KEY, payload_key)
             .await
             .map_err(redis_error)?
         {
             continue;
         }
 
-        let text = github_get_text(http, &format!("{root}/{file_path}"), github_token).await?;
-        // A wrapper and its data can land together. Process the data blob
-        // directly so a later change to just the list has its own identity.
-        if file_path.ends_with(".html")
-            && let Some(fragment) = extract_hash_fragment(&text)
-            && let Some(id) = fragment.strip_prefix("id=")
-            && uuid::Uuid::parse_str(id).is_ok()
-            && changed_paths.contains(format!("lists/{id}.txt").as_str())
-        {
-            continue;
-        }
-        let entries = resolve_payload(http, &root, github_token, text).await?;
         let offset = redis
-            .hget::<Option<usize>, _, _>(OFFSETS_KEY, blob_sha)
+            .hget::<Option<usize>, _, _>(OFFSETS_KEY, payload_key)
             .await
             .map_err(redis_error)?
             .unwrap_or_default();
@@ -590,7 +615,7 @@ async fn process_commit(
             },
             |done| async move {
                 redis
-                    .hset::<(), _, _>(OFFSETS_KEY, (blob_sha, done))
+                    .hset::<(), _, _>(OFFSETS_KEY, (payload_key, done))
                     .await
                     .map_err(redis_error)
             },
@@ -601,11 +626,11 @@ async fn process_commit(
         files_processed += 1;
 
         redis
-            .sadd::<(), _, _>(PROCESSED_FILES_KEY, blob_sha)
-            .await
-            .map_err(redis_error)?;
-        redis
-            .hdel::<(), _, _>(OFFSETS_KEY, blob_sha)
+            .eval::<i64, _, _, _>(
+                COMPLETE_FILE,
+                vec![PROCESSED_FILES_KEY, OFFSETS_KEY],
+                payload_key,
+            )
             .await
             .map_err(redis_error)?;
 
@@ -661,15 +686,20 @@ async fn write_dmm_status(
     redis: &fred::clients::Client,
     app_cfg: &AppConfig,
 ) -> Result<(), JobError> {
-    let latest_commit_sha: Option<String> = redis.get(LATEST_SHA_KEY).await.unwrap_or(None);
-    let backfill_next_raw: Option<String> = redis.get(BACKFILL_SHA_KEY).await.unwrap_or(None);
+    let latest_commit_sha: Option<String> = redis.get(LATEST_SHA_KEY).await.map_err(redis_error)?;
+    let cursor = read_cursor(redis).await?;
+    let backfill_next_raw: Option<String> =
+        redis.get(BACKFILL_SHA_KEY).await.map_err(redis_error)?;
     let backfill_complete = backfill_next_raw.as_deref() == Some(BACKFILL_DONE);
     let backfill_next_commit_sha = if backfill_complete {
         None
     } else {
         backfill_next_raw
     };
-    let processed_file_sha_count: i64 = redis.scard(PROCESSED_FILES_KEY).await.unwrap_or(0);
+    let processed_file_sha_count: i64 = redis
+        .scard(PROCESSED_FILES_KEY)
+        .await
+        .map_err(redis_error)?;
 
     let status = serde_json::json!({
         "enabled": app_cfg.is_scrap_from_dmm_hashlist,
@@ -684,6 +714,7 @@ async fn write_dmm_status(
         "commits_per_run": app_cfg.dmm_hashlist_commits_per_run,
         "backfill_commits_per_run": app_cfg.dmm_hashlist_backfill_commits_per_run,
         "latest_commit_sha": latest_commit_sha,
+        "incremental_cursor": cursor,
         "backfill_next_commit_sha": backfill_next_commit_sha,
         "backfill_complete": backfill_complete,
         "processed_file_sha_count": processed_file_sha_count,
@@ -691,23 +722,178 @@ async fn write_dmm_status(
 
     let payload =
         serde_json::to_string(&status).map_err(|e| JobError::other(format!("status JSON: {e}")))?;
-    let _ = redis
+    redis
         .set::<(), _, _>(STATUS_KEY, payload.as_str(), None, None, false)
-        .await;
-    Ok(())
+        .await
+        .map_err(redis_error)
 }
 
 async fn reset_checkpoints(redis: &fred::clients::Client) -> Result<(), JobError> {
     redis
         .del::<(), _>(vec![
             LATEST_SHA_KEY,
-            INITIAL_SHA_KEY,
+            CURSOR_KEY,
             OFFSETS_KEY,
             BACKFILL_SHA_KEY,
             PROCESSED_FILES_KEY,
         ])
         .await
         .map_err(redis_error)
+}
+
+// Comparison order can interleave independent branches. A partially processed
+// page is progress within a fixed range, not a new ancestor of every pending SHA.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Cursor {
+    base: Option<String>,
+    target: String,
+    total: usize,
+    done: usize,
+    last_processed_sha: Option<String>,
+}
+
+async fn read_cursor(redis: &fred::clients::Client) -> Result<Option<Cursor>, JobError> {
+    redis
+        .get::<Option<String>, _>(CURSOR_KEY)
+        .await
+        .map_err(redis_error)?
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(Into::into)
+}
+
+impl Cursor {
+    fn page_url(&self, repo: &str) -> String {
+        if let Some(base) = &self.base {
+            format!(
+                "{repo}/compare/{base}...{}?per_page=100&page={}",
+                self.target,
+                self.done / 100 + 1
+            )
+        } else {
+            format!("{repo}/commits?sha={}&per_page={}", self.target, self.total)
+        }
+    }
+
+    fn batch(&self, data: &serde_json::Value, limit: usize) -> Result<Vec<String>, JobError> {
+        let page = pending_commits(data, self.base.as_deref(), 100)?;
+        let skip = self.done % 100;
+        let expected = self
+            .total
+            .checked_sub(self.done)
+            .ok_or_else(|| JobError::other("Invalid DMM cursor"))?;
+        if expected == 0
+            || page.len() != (skip + expected).min(100)
+            || (self.base.is_some() && comparison_size(data)? != self.total)
+            || (skip + expected <= 100 && page.last() != Some(&self.target))
+        {
+            return Err(JobError::other(
+                "Incomplete or inconsistent DMM history page",
+            ));
+        }
+        Ok(page.into_iter().skip(skip).take(limit).collect())
+    }
+}
+
+fn comparison_size(data: &serde_json::Value) -> Result<usize, JobError> {
+    data["total_commits"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| JobError::other("Missing DMM comparison size"))
+}
+
+async fn incremental_batch(
+    http: &reqwest::Client,
+    redis: &fred::clients::Client,
+    repo: &str,
+    branch: &str,
+    token: Option<&str>,
+    limit: usize,
+) -> Result<Option<(Cursor, Vec<String>)>, JobError> {
+    if let Some(cursor) = read_cursor(redis).await? {
+        let data = github_get_json(http, &cursor.page_url(repo), token).await?;
+        let batch = cursor.batch(&data, limit)?;
+        return Ok(Some((cursor, batch)));
+    }
+    let base = redis
+        .get::<Option<String>, _>(LATEST_SHA_KEY)
+        .await
+        .map_err(redis_error)?;
+    let count = if base.is_some() { 1 } else { limit };
+    let url = format!("{repo}/commits?sha={branch}&per_page={count}");
+    let head = github_get_json(http, &url, token).await?;
+    let target = head[0]["sha"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| JobError::other("Missing DMM branch head"))?
+        .to_owned();
+    if base.as_ref() == Some(&target) {
+        return Ok(None);
+    }
+    let mut cursor = Cursor {
+        base,
+        target,
+        done: 0,
+        total: 0,
+        last_processed_sha: None,
+    };
+    let data = if cursor.base.is_some() {
+        let page = github_get_json(http, &cursor.page_url(repo), token).await?;
+        cursor.total = comparison_size(&page)?;
+        page
+    } else {
+        cursor.total = head.as_array().map_or(0, Vec::len);
+        head
+    };
+    let batch = cursor.batch(&data, limit)?;
+    redis
+        .set::<(), _, _>(
+            CURSOR_KEY,
+            serde_json::to_string(&cursor)?,
+            None,
+            None,
+            false,
+        )
+        .await
+        .map_err(redis_error)?;
+    Ok(Some((cursor, batch)))
+}
+
+const FINISH_RANGE: &str = r#"
+    redis.call('SET', KEYS[1], ARGV[1])
+    return redis.call('DEL', KEYS[2])
+"#;
+
+async fn advance_cursor(
+    redis: &fred::clients::Client,
+    cursor: &mut Cursor,
+    sha: String,
+) -> Result<(), JobError> {
+    cursor.done += 1;
+    if cursor.done == cursor.total {
+        redis
+            .eval::<i64, _, _, _>(
+                FINISH_RANGE,
+                vec![LATEST_SHA_KEY, CURSOR_KEY],
+                cursor.target.as_str(),
+            )
+            .await
+            .map_err(redis_error)?;
+    } else {
+        cursor.last_processed_sha = Some(sha);
+        redis
+            .set::<(), _, _>(
+                CURSOR_KEY,
+                serde_json::to_string(cursor)?,
+                None,
+                None,
+                false,
+            )
+            .await
+            .map_err(redis_error)?;
+    }
+    Ok(())
 }
 
 fn pending_commits(
@@ -774,76 +960,45 @@ async fn run_ingestion(
 
     if app_cfg.dmm_hashlist_commits_per_run > 0 {
         let limit = app_cfg.dmm_hashlist_commits_per_run.min(100);
-        let base = redis
-            .get::<Option<String>, _>(LATEST_SHA_KEY)
-            .await
-            .map_err(redis_error)?;
         let repo = format!(
             "https://api.github.com/repos/{}/{}",
             app_cfg.dmm_hashlist_repo_owner, app_cfg.dmm_hashlist_repo_name
         );
-        let branch = &app_cfg.dmm_hashlist_branch;
-        let to_process = if let Some(sha) = &base {
-            let url = format!("{repo}/compare/{sha}...{branch}?per_page={limit}&page=1");
-            pending_commits(
-                &github_get_json(http, &url, github_token).await?,
-                Some(sha),
-                limit,
-            )?
-        } else if let Some(first) = redis
-            .get::<Option<String>, _>(INITIAL_SHA_KEY)
-            .await
-            .map_err(redis_error)?
+        if let Some((mut cursor, to_process)) = incremental_batch(
+            http,
+            redis,
+            &repo,
+            &app_cfg.dmm_hashlist_branch,
+            github_token,
+            limit,
+        )
+        .await?
         {
-            vec![first]
-        } else {
-            let url = format!("{repo}/commits?sha={branch}&per_page={limit}");
-            let batch = pending_commits(
-                &github_get_json(http, &url, github_token).await?,
-                None,
-                limit,
-            )?;
-            // Pin the first attempt so a moving head cannot displace a failed bootstrap.
-            if let Some(first) = batch.first() {
-                redis
-                    .set::<(), _, _>(INITIAL_SHA_KEY, first.as_str(), None, None, false)
-                    .await
-                    .map_err(redis_error)?;
-            }
-            batch
-        };
-        for commit_sha in to_process {
-            if ctx.is_cancelled() {
-                return Err(JobError::Cancelled);
-            }
+            for commit_sha in to_process {
+                if ctx.is_cancelled() {
+                    return Err(JobError::Cancelled);
+                }
 
-            let commit_stats = process_commit(
-                ctx,
-                http,
-                pool,
-                redis,
-                app_cfg,
-                &commit_sha,
-                tmdb_api_key,
-                tvdb_api_key,
-                cinemeta_fallback,
-                github_token,
-                keyword_filters,
-            )
-            .await?;
-            redis
-                .set::<(), _, _>(LATEST_SHA_KEY, commit_sha, None, None, false)
-                .await
-                .map_err(redis_error)?;
-            if base.is_none() && stats.incr_commits == 0 {
-                redis
-                    .del::<(), _>(INITIAL_SHA_KEY)
-                    .await
-                    .map_err(redis_error)?;
+                let commit_stats = process_commit(
+                    ctx,
+                    http,
+                    pool,
+                    redis,
+                    app_cfg,
+                    &commit_sha,
+                    tmdb_api_key,
+                    tvdb_api_key,
+                    cinemeta_fallback,
+                    github_token,
+                    keyword_filters,
+                )
+                .await?;
+                advance_cursor(redis, &mut cursor, commit_sha).await?;
+                write_dmm_status(redis, app_cfg).await?;
+                stats.incr_commits += 1;
+                stats.incr_files += commit_stats.files_processed;
+                stats.incr_streams += commit_stats.streams_created;
             }
-            stats.incr_commits += 1;
-            stats.incr_files += commit_stats.files_processed;
-            stats.incr_streams += commit_stats.streams_created;
         }
     }
 
@@ -1081,6 +1236,67 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "requires migrated TEST_DATABASE_URL"]
+    async fn retry_repairs_missing_media_link_without_counting_an_insert() {
+        let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let media_id: i32 = sqlx::query_scalar(
+            "INSERT INTO media (type,title,year,adult,is_blocked,is_public,is_user_created,total_streams,nudity_status,created_at)
+             VALUES ($1,'Dmm Retry Fixture',2001,false,false,true,false,0,'UNKNOWN',now()) RETURNING id"
+        ).bind(crate::db::MediaType::Movie).fetch_one(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO media_external_id (media_id,provider,external_id) VALUES ($1,'tmdb',$2)",
+        )
+        .bind(media_id)
+        .bind(format!("fixture-{media_id}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let entry = HashlistEntry {
+            filename: "Dmm.Retry.Fixture.2001.1080p.mkv".into(),
+            info_hash: format!("00000000{}", uuid::Uuid::new_v4().simple()),
+            size: 1000,
+        };
+        let http = reqwest::Client::new();
+        let filters = KeywordFilterCache::default();
+        let store = || store_torrent_stream(&pool, &http, &entry, None, None, false, &filters);
+        assert!(store().await.unwrap());
+        let stream_id: i32 =
+            sqlx::query_scalar("SELECT stream_id FROM torrent_stream WHERE info_hash=$1")
+                .bind(&entry.info_hash)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query("DELETE FROM stream_media_link WHERE stream_id=$1")
+            .bind(stream_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!store().await.unwrap());
+        assert!(!store().await.unwrap());
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM stream_media_link WHERE stream_id=$1 AND media_id=$2",
+        )
+        .bind(stream_id)
+        .bind(media_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM stream WHERE id=$1")
+            .bind(stream_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM media WHERE id=$1")
+            .bind(media_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
     async fn interrupted_file_resumes_after_last_complete_chunk() {
         let rows: Vec<_> = (0..104)
             .map(|size| HashlistEntry {
@@ -1162,8 +1378,11 @@ mod tests {
             let html = format!(
                 r#"<iframe src="https://debridmediamanager.com/hashlist#{fragment}"></iframe>"#
             );
-            let rows = resolve_payload(&http, &root, None, html).await.unwrap();
-            assert_eq!(rows[0].filename, "Example.mkv");
+            let rows = resolve_payload(&http, &root, None, "list.html", format!("Welcome {html}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rows.entries[0].filename, "Example.mkv");
         }
     }
 
@@ -1178,11 +1397,226 @@ mod tests {
             "bad",
         ] {
             assert!(
-                resolve_payload(&http, &server.uri(), None, text.into())
+                resolve_payload(&http, &server.uri(), None, "lists/list.txt", text.into())
                     .await
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn iframe_uses_exact_src_and_raw_urls_preserve_filename() {
+        let page = r#"<iframe title="x" src = 'https://debridmediamanager.com/hashlist#valid' data-src="https://debridmediamanager.com/hashlist#bad"></iframe>"#;
+        assert_eq!(extract_hash_fragment(page).as_deref(), Some("valid"));
+        assert_eq!(
+            raw_url("https://example.org/revision", "lists/Summer #1?%.html")
+                .unwrap()
+                .as_str(),
+            "https://example.org/revision/lists/Summer%20%231%3F%25.html"
+        );
+        assert!(check_file_count(2999).is_ok());
+        assert!(check_file_count(3000).is_err());
+    }
+
+    #[tokio::test]
+    async fn unrelated_html_is_skipped_but_broken_wrappers_fail() {
+        let http = reqwest::Client::new();
+        let index = "<iframe data-src='https://debridmediamanager.com/hashlist#bad'></iframe>";
+        assert!(
+            resolve_payload(&http, "", None, "index.html", index.into())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for fragment in ["", "#", "#bad"] {
+            let page = format!(
+                "<iframe src='https://debridmediamanager.com/hashlist{fragment}'></iframe>"
+            );
+            assert!(
+                resolve_payload(&http, "", None, "bad.html", page)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_wrapper_tracks_the_resolved_list_across_revisions() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        let id = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
+        let wrapper =
+            format!("<iframe src='https://debridmediamanager.com/hashlist#id={id}'></iframe>");
+        let http = reqwest::Client::new();
+        let mut keys = Vec::new();
+        for rev in ["first", "second"] {
+            let root = format!("{}/{rev}", server.uri());
+            let body = lz_str::compress_to_encoded_uri_component(
+                format!(r#"{{"title":"{rev}","torrents":[]}}"#).as_str(),
+            );
+            Mock::given(path(format!("/{rev}/lists/{id}.txt")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body.clone()))
+                .mount(&server)
+                .await;
+            let direct = resolve_payload(&http, &root, None, "list.txt", body)
+                .await
+                .unwrap()
+                .unwrap();
+            for _ in 0..2 {
+                let wrapped = resolve_payload(&http, &root, None, "same.html", wrapper.clone())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(direct.key, wrapped.key);
+            }
+            keys.push(direct.key);
+        }
+        assert_ne!(keys[0], keys[1]);
+    }
+
+    #[test]
+    fn pinned_history_handles_page_boundaries_and_short_bootstrap() {
+        use serde_json::json;
+        let mut cursor = Cursor {
+            base: Some("a".into()),
+            target: "merge".into(),
+            total: 101,
+            done: 99,
+            last_processed_sha: None,
+        };
+        let page = json!({"status":"ahead","merge_base_commit":{"sha":"a"},"total_commits":101,
+            "commits":(1..=100).map(|i|json!({"sha":i.to_string()})).collect::<Vec<_>>()});
+        assert_eq!(cursor.batch(&page, 4).unwrap(), ["100"]);
+        cursor.done += 1;
+        assert!(
+            cursor
+                .page_url("repo")
+                .ends_with("a...merge?per_page=100&page=2")
+        );
+        let mut last = json!({"status":"ahead","merge_base_commit":{"sha":"a"},"total_commits":101,"commits":[{"sha":"wrong"}]});
+        assert!(cursor.batch(&last, 1).is_err());
+        last["commits"][0]["sha"] = json!("merge");
+        assert_eq!(cursor.batch(&last, 1).unwrap(), ["merge"]);
+        let initial = Cursor {
+            base: None,
+            total: 2,
+            done: 1,
+            ..cursor
+        };
+        assert_eq!(
+            initial
+                .batch(&json!([{"sha":"merge"},{"sha":"older"}]), 1)
+                .unwrap(),
+            ["merge"]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable empty TEST_REDIS_URL and SECRET_KEY"]
+    async fn merge_retries_publish_partial_progress_without_switching_branches() {
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let redis = crate::cache::client::build(&std::env::var("TEST_REDIS_URL").unwrap())
+            .await
+            .unwrap();
+        for key in [
+            CURSOR_KEY,
+            LATEST_SHA_KEY,
+            OFFSETS_KEY,
+            PROCESSED_FILES_KEY,
+            STATUS_KEY,
+        ] {
+            assert!(!redis.exists::<bool, _>(key).await.unwrap());
+        }
+        let server = MockServer::start().await;
+        let repo = server.uri();
+        let http = reqwest::Client::new();
+        Mock::given(path("/commits"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"sha":"merge"}])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/compare/start...merge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status":"ahead","merge_base_commit":{"sha":"start"},"total_commits":3,
+                "commits":[{"sha":"left"},{"sha":"right"},{"sha":"merge"}]
+            })))
+            .mount(&server)
+            .await;
+        redis
+            .set::<(), _, _>(LATEST_SHA_KEY, "start", None, None, false)
+            .await
+            .unwrap();
+        for expected in ["left", "right", "merge"] {
+            let (mut cursor, batch) = incremental_batch(&http, &redis, &repo, "main", None, 1)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch, [expected]);
+            assert_eq!(
+                redis.get::<String, _>(LATEST_SHA_KEY).await.unwrap(),
+                "start"
+            );
+            if expected == "right" {
+                // Simulate the second commit failing before it can advance.
+                let status: String = redis.get(STATUS_KEY).await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&status).unwrap()["incremental_cursor"]
+                        ["last_processed_sha"],
+                    "left"
+                );
+                assert_eq!(
+                    incremental_batch(&http, &redis, &repo, "main", None, 1)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .1,
+                    batch
+                );
+            }
+            advance_cursor(&redis, &mut cursor, expected.into())
+                .await
+                .unwrap();
+            write_dmm_status(&redis, &AppConfig::from_env())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            redis.get::<String, _>(LATEST_SHA_KEY).await.unwrap(),
+            "merge"
+        );
+        assert!(read_cursor(&redis).await.unwrap().is_none());
+        redis
+            .hset::<(), _, _>(OFFSETS_KEY, ("payload", 50))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            redis
+                .eval::<i64, _, _, _>(
+                    COMPLETE_FILE,
+                    vec![PROCESSED_FILES_KEY, OFFSETS_KEY],
+                    "payload",
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            redis
+                .sismember::<bool, _, _>(PROCESSED_FILES_KEY, "payload")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            redis
+                .hget::<Option<usize>, _, _>(OFFSETS_KEY, "payload")
+                .await
+                .unwrap(),
+            None
+        );
+        redis
+            .del::<(), _>(vec![LATEST_SHA_KEY, STATUS_KEY, PROCESSED_FILES_KEY])
+            .await
+            .unwrap();
     }
 
     #[test]
