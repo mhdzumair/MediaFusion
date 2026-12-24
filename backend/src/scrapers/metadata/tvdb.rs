@@ -71,8 +71,10 @@ async fn tvdb_get(
     api_key: &str,
     path: &str,
     query: &[(&str, &str)],
-) -> Option<Value> {
-    let token = auth_token(http, api_key).await?;
+) -> Result<Option<Value>, super::JobError> {
+    let token = auth_token(http, api_key)
+        .await
+        .ok_or_else(|| super::JobError::other("TVDB authentication failed"))?;
     let mut url = format!("{TVDB_API_URL}/{path}");
     if !query.is_empty() {
         let qs: String = query
@@ -84,54 +86,38 @@ async fn tvdb_get(
         url.push_str(&qs);
     }
 
-    let resp = http
-        .get(&url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .ok()?;
-
-    if resp.status().as_u16() == 404 {
-        return None;
-    }
-    if !resp.status().is_success() {
-        warn!("TVDB GET {path} failed: HTTP {}", resp.status());
-        return None;
-    }
-
-    resp.json().await.ok()
+    super::provider_json(
+        http.get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(30)),
+    )
+    .await
 }
 
-pub async fn search(
+async fn try_search(
     http: &reqwest::Client,
     api_key: &str,
     title: &str,
     media_type: &str,
     limit: usize,
-) -> Vec<MetadataMatch> {
+) -> Result<Vec<MetadataMatch>, super::JobError> {
     let tvdb_type = if media_type == "movie" {
         "movie"
     } else {
         "series"
     };
-    let data = match tvdb_get(
+    let data = tvdb_get(
         http,
         api_key,
         "search",
         &[("query", title), ("type", tvdb_type)],
     )
-    .await
-    {
-        Some(d) => d,
-        None => return Vec::new(),
-    };
-
-    let items = match data["data"].as_array() {
-        Some(a) => a,
-        None => return Vec::new(),
-    };
+    .await?
+    .ok_or_else(super::invalid_response)?;
+    let items = data["data"]
+        .as_array()
+        .ok_or_else(super::invalid_response)?;
 
     let mut out = Vec::new();
     for item in items.iter().take(limit) {
@@ -183,7 +169,7 @@ pub async fn search(
         });
     }
 
-    out
+    Ok(out)
 }
 
 /// Search TVDB for import UI matches (JSON payload for analyze UI).
@@ -193,9 +179,9 @@ pub async fn search_import_tvdb(
     title: &str,
     media_type: &str,
     limit: usize,
-) -> Vec<serde_json::Value> {
-    search(http, api_key, title, media_type, limit)
-        .await
+) -> Result<Vec<serde_json::Value>, super::JobError> {
+    Ok(try_search(http, api_key, title, media_type, limit)
+        .await?
         .into_iter()
         .map(|m| {
             let result_type = if media_type == "movie" {
@@ -212,7 +198,7 @@ pub async fn search_import_tvdb(
                 "type": result_type,
             })
         })
-        .collect()
+        .collect())
 }
 
 pub async fn fetch_by_id(
@@ -221,14 +207,32 @@ pub async fn fetch_by_id(
     tvdb_id: &str,
     is_series: bool,
 ) -> Option<NormalizedMetadata> {
+    try_fetch_by_id(http, api_key, tvdb_id, is_series, false)
+        .await
+        .ok()
+        .flatten()
+}
+
+pub(super) async fn try_fetch_by_id(
+    http: &reqwest::Client,
+    api_key: &str,
+    tvdb_id: &str,
+    is_series: bool,
+    strict: bool,
+) -> Result<Option<NormalizedMetadata>, super::JobError> {
     let path = if is_series {
         format!("series/{tvdb_id}/extended")
     } else {
         format!("movies/{tvdb_id}/extended")
     };
-    let data = tvdb_get(http, api_key, &path, &[]).await?;
+    let Some(data) = tvdb_get(http, api_key, &path, &[]).await? else {
+        return Ok(None);
+    };
     let record = &data["data"];
-    let title = record["name"].as_str()?.to_string();
+    let title = record["name"]
+        .as_str()
+        .ok_or_else(super::invalid_response)?
+        .to_string();
     let year = record["year"]
         .as_str()
         .and_then(|y| y.parse().ok())
@@ -245,7 +249,7 @@ pub async fn fetch_by_id(
 
     let mut seasons = vec![];
     if is_series {
-        seasons = fetch_series_episodes(http, api_key, tvdb_id).await;
+        seasons = fetch_series_episodes(http, api_key, tvdb_id, strict).await?;
     }
 
     let mut external_ids = vec![("tvdb".to_string(), tvdb_id.to_string())];
@@ -345,7 +349,7 @@ pub async fn fetch_by_id(
         None
     };
 
-    Some(NormalizedMetadata {
+    Ok(Some(NormalizedMetadata {
         media_type: if is_series {
             MediaType::Series
         } else {
@@ -374,14 +378,15 @@ pub async fn fetch_by_id(
         trailers,
         network,
         ..Default::default()
-    })
+    }))
 }
 
 async fn fetch_series_episodes(
     http: &reqwest::Client,
     api_key: &str,
     tvdb_id: &str,
-) -> Vec<NormalizedSeason> {
+    strict: bool,
+) -> Result<Vec<NormalizedSeason>, super::JobError> {
     let mut all_episodes: Vec<Value> = vec![];
     let mut page = 0;
 
@@ -394,13 +399,24 @@ async fn fetch_series_episodes(
             tvdb_get(http, api_key, &path, &[("page", &page_str)]).await
         };
 
+        let data = if strict {
+            data?
+        } else {
+            data.unwrap_or_default()
+        };
         let Some(data) = data else {
             if page == 0 {
                 let alt_path = format!("series/{tvdb_id}/episodes/official/eng");
-                if let Some(alt) = tvdb_get(http, api_key, &alt_path, &[]).await
-                    && let Some(eps) = alt["data"]["episodes"].as_array()
-                {
-                    all_episodes.extend(eps.clone());
+                let alt = tvdb_get(http, api_key, &alt_path, &[]).await;
+                if let Some(alt) = if strict {
+                    alt?
+                } else {
+                    alt.unwrap_or_default()
+                } {
+                    let eps = alt["data"]["episodes"]
+                        .as_array()
+                        .ok_or_else(super::invalid_response)?;
+                    all_episodes.extend_from_slice(eps);
                 }
             }
             break;
@@ -416,6 +432,8 @@ async fn fetch_series_episodes(
             if all_episodes.len() >= total {
                 break;
             }
+        } else if strict {
+            return Err(super::invalid_response());
         } else {
             break;
         }
@@ -425,7 +443,7 @@ async fn fetch_series_episodes(
         }
     }
 
-    group_episodes_by_season(&all_episodes)
+    Ok(group_episodes_by_season(&all_episodes))
 }
 
 fn group_episodes_by_season(episodes: &[Value]) -> Vec<NormalizedSeason> {

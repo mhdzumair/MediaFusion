@@ -7,6 +7,7 @@
 ///   4. Minimal stub creation so the stream is never lost
 use std::collections::HashMap;
 
+use crate::jobs::JobError;
 use futures::future::join_all;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -670,9 +671,64 @@ pub async fn ensure_media_for_import(
     prefetch: Option<&ImportMetadataCache>,
     nsfw_scan_on_import: bool,
 ) -> Option<i32> {
+    try_ensure_media_for_import(
+        pool,
+        http,
+        meta_id,
+        meta_type,
+        tmdb_api_key,
+        tvdb_api_key,
+        overrides,
+        prefetch,
+        ImportMode::Standard {
+            nsfw_scan_on_import,
+        },
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
+// Only committed IDs are retained. Never cache guides, misses or failed writes.
+pub(crate) struct DmmRepairs(moka::sync::Cache<(bool, String), i32>);
+
+impl Default for DmmRepairs {
+    fn default() -> Self {
+        Self(moka::sync::Cache::new(8192))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ImportMode<'a> {
+    Standard {
+        nsfw_scan_on_import: bool,
+    },
+    Checkpointed {
+        repairs: &'a DmmRepairs,
+        cinemeta: bool,
+    },
+}
+
+async fn adult_identity(pool: &PgPool, provider: &str, id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM media_external_id e JOIN media m ON m.id=e.media_id WHERE e.provider=$1 AND e.external_id=$2 AND m.adult)")
+        .bind(provider).bind(id).fetch_one(pool).await
+}
+
+// Checkpointed imports must distinguish a skipped match from a failed write.
+async fn try_ensure_media_for_import(
+    pool: &PgPool,
+    http: &reqwest::Client,
+    meta_id: &str,
+    meta_type: &str,
+    tmdb_api_key: Option<&str>,
+    tvdb_api_key: Option<&str>,
+    overrides: ImportMediaOverrides<'_>,
+    prefetch: Option<&ImportMetadataCache>,
+    mode: ImportMode<'_>,
+) -> Result<Option<i32>, JobError> {
     let meta_id = meta_id.trim();
     if meta_id.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     if let Some(raw) = meta_id
@@ -680,13 +736,14 @@ pub async fn ensure_media_for_import(
         .or_else(|| meta_id.strip_prefix("mf"))
         && let Ok(id) = raw.parse::<i32>()
     {
-        return Some(id);
+        return Ok(Some(id));
     }
 
-    if let Ok(Some(id)) =
-        crate::db::get_media_id_by_external_id(pool, meta_id, Some(meta_type)).await
+    if matches!(mode, ImportMode::Standard { .. })
+        && let Some(id) =
+            crate::db::get_media_id_by_external_id(pool, meta_id, Some(meta_type)).await?
     {
-        return Some(id.0);
+        return Ok(Some(id.0));
     }
 
     let fetch_meta_type = if meta_type == "sports" {
@@ -695,6 +752,16 @@ pub async fn ensure_media_for_import(
         meta_type
     };
     let is_series = fetch_meta_type == "series";
+    if let ImportMode::Checkpointed { repairs, .. } = mode {
+        if let Some(id) = repairs.0.get(&(is_series, meta_id.to_owned())) {
+            return Ok(Some(id));
+        }
+        if let Some((provider, id)) = crate::scrapers::metadata::parse_import_meta_id(meta_id)
+            && adult_identity(pool, provider, &id).await?
+        {
+            return Ok(None);
+        }
+    }
     let db_type = if is_series {
         MediaType::Series
     } else {
@@ -706,14 +773,22 @@ pub async fn ensure_media_for_import(
         && prefetch.is_none()
         && let Some((provider, ext_id)) = crate::scrapers::metadata::parse_import_meta_id(meta_id)
     {
-        normalized = crate::scrapers::metadata::fetch_normalized(
-            http,
-            &import_fetch_ctx(tmdb_api_key, tvdb_api_key),
-            provider,
-            &ext_id,
-            is_series,
-        )
-        .await;
+        let mut ctx = import_fetch_ctx(tmdb_api_key, tvdb_api_key);
+        normalized = match mode {
+            ImportMode::Checkpointed { cinemeta, .. } => {
+                ctx.cinemeta_fallback = cinemeta;
+                crate::scrapers::metadata::fetch_checkpointed(
+                    http, &ctx, provider, &ext_id, is_series,
+                )
+                .await?
+            }
+            ImportMode::Standard { .. } => {
+                crate::scrapers::metadata::fetch_normalized(
+                    http, &ctx, provider, &ext_id, is_series,
+                )
+                .await
+            }
+        };
     }
 
     let fallback_title = overrides
@@ -722,7 +797,7 @@ pub async fn ensure_media_for_import(
         .map(str::to_string)
         .or_else(|| normalized.as_ref().map(|d| d.title.clone()))
         .or_else(|| prefetched_fallback_title(prefetch, meta_id, fetch_meta_type))
-        .or_else(|| Some(meta_id.to_string()))?;
+        .unwrap_or_else(|| meta_id.to_string());
 
     let mut meta = normalized.unwrap_or_else(|| crate::db::NormalizedMetadata {
         media_type: db_type,
@@ -739,10 +814,14 @@ pub async fn ensure_media_for_import(
         overrides.release_date,
     );
 
-    if meta.external_ids.is_empty()
+    if (meta.external_ids.is_empty() || matches!(mode, ImportMode::Checkpointed { .. }))
         && let Some((provider, ext_id)) = crate::scrapers::metadata::parse_import_meta_id(meta_id)
+        && !meta
+            .external_ids
+            .iter()
+            .any(|(p, id)| p == provider && id == &ext_id)
     {
-        meta.external_ids.push((provider.to_string(), ext_id));
+        meta.external_ids.insert(0, (provider.to_string(), ext_id));
     }
 
     if meta.adult {
@@ -750,25 +829,58 @@ pub async fn ensure_media_for_import(
             "ensure_media_for_import: rejecting adult title '{}' for meta_id={meta_id}",
             meta.title
         );
-        return None;
+        return Ok(None);
     }
 
-    let media_id = crate::db::store_media(
-        pool,
-        &meta,
-        crate::db::StoreMediaOpts {
+    let media_id = match mode {
+        ImportMode::Checkpointed { repairs, .. } => {
+            // A provider may return an IMDb alias for a TMDB/TVDB lookup.
+            if meta.external_ids.len() > 1 {
+                let (providers, ids): (Vec<_>, Vec<_>) = meta
+                    .external_ids
+                    .iter()
+                    .map(|(p, id)| (p.as_str(), id.as_str()))
+                    .unzip();
+                let adult:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM unnest($1::text[], $2::text[]) AS ids(provider,external_id) JOIN media_external_id e USING(provider,external_id) JOIN media m ON m.id=e.media_id WHERE m.adult)")
+                    .bind(providers).bind(ids).fetch_one(pool).await?;
+                if adult {
+                    return Ok(None);
+                }
+            }
+            let stored = crate::db::metadata_store::store_dmm_media(pool, &meta).await?;
+            repairs.0.insert((is_series, meta_id.to_owned()), stored.0);
+            for (provider, id) in &meta.external_ids {
+                let alias = if provider == "imdb" {
+                    id.clone()
+                } else {
+                    format!("{provider}:{id}")
+                };
+                if alias != meta_id {
+                    repairs.0.insert((is_series, alias), stored.0);
+                }
+            }
+            stored
+        }
+        ImportMode::Standard {
             nsfw_scan_on_import,
-            ..crate::db::StoreMediaOpts::default()
-        },
-    )
-    .await
-    .ok()?;
+        } => {
+            crate::db::store_media(
+                pool,
+                &meta,
+                crate::db::StoreMediaOpts {
+                    nsfw_scan_on_import,
+                    ..crate::db::StoreMediaOpts::default()
+                },
+            )
+            .await?
+        }
+    };
 
     info!(
         "ensure_media_for_import: stored media {} for meta_id={meta_id}",
         media_id.0
     );
-    Some(media_id.0)
+    Ok(Some(media_id.0))
 }
 
 pub async fn link_stream_to_media(
@@ -876,8 +988,12 @@ fn dmm_import_meta_id(entry: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn dmm_candidate_has_external_id(candidate: &crate::db::media::MediaCandidate) -> bool {
-    candidate.imdb_id.is_some() || candidate.tmdb_id.is_some() || candidate.tvdb_id.is_some()
+fn dmm_candidate_id(candidate: &crate::db::media::MediaCandidate) -> Option<String> {
+    candidate
+        .imdb_id
+        .clone()
+        .or_else(|| candidate.tmdb_id.as_ref().map(|id| format!("tmdb:{id}")))
+        .or_else(|| candidate.tvdb_id.as_ref().map(|id| format!("tvdb:{id}")))
 }
 
 fn dmm_effective_year(parsed_year: Option<i32>, torrent_title: Option<&str>) -> Option<i32> {
@@ -937,14 +1053,16 @@ async fn pick_best_dmm_db_candidate(
     effective_year: Option<i32>,
     media_type: &str,
     episode_number: Option<i32>,
-) -> Option<crate::scrapers::SearchMeta> {
-    let mut best: Option<(i32, crate::scrapers::SearchMeta)> = None;
+) -> Result<Option<(String, crate::scrapers::SearchMeta)>, sqlx::Error> {
+    let mut best: Option<(i32, String, crate::scrapers::SearchMeta)> = None;
 
-    for candidate in crate::db::search_media_candidates(pool, media_type, title, None).await {
-        if !dmm_candidate_has_external_id(&candidate) {
+    for candidate in
+        crate::db::media::try_search_media_candidates(pool, media_type, title, None, true).await?
+    {
+        let Some(provider_id) = dmm_candidate_id(&candidate) else {
             continue;
-        }
-        let akas = crate::db::load_aka_titles(pool, candidate.media_id).await;
+        };
+        let akas = crate::db::media::try_load_aka_titles(pool, candidate.media_id).await?;
         if !is_valid_dmm_metadata_match(
             title,
             effective_year,
@@ -976,13 +1094,13 @@ async fn pick_best_dmm_db_candidate(
         };
         if best
             .as_ref()
-            .is_none_or(|(best_score, _)| score > *best_score)
+            .is_none_or(|(best_score, ..)| score > *best_score)
         {
-            best = Some((score, meta));
+            best = Some((score, provider_id, meta));
         }
     }
 
-    best.map(|(_, meta)| meta)
+    Ok(best.map(|(_, id, meta)| (id, meta)))
 }
 
 /// Resolve DMM hashlist metadata without creating title-only stubs.
@@ -990,7 +1108,7 @@ async fn pick_best_dmm_db_candidate(
 /// Mirrors Python `_resolve_meta_id`: DB search → external providers → `None` when
 /// no confident match (similarity ≥ 87, year sanity). Requires real provider IDs
 /// (imdb/tmdb/tvdb) — internal `media.id` is never written to `media_external_id`.
-pub async fn search_meta_for_dmm_hashlist(
+pub(crate) async fn search_meta_for_dmm_hashlist(
     pool: &PgPool,
     http: &reqwest::Client,
     title: &str,
@@ -1001,17 +1119,43 @@ pub async fn search_meta_for_dmm_hashlist(
     cinemeta_fallback_enabled: bool,
     torrent_title: Option<&str>,
     episode_number: Option<i32>,
-) -> Option<crate::scrapers::SearchMeta> {
+    repairs: &DmmRepairs,
+) -> Result<Option<crate::scrapers::SearchMeta>, JobError> {
     let media_type = if is_series { "series" } else { "movie" };
     let effective_year = dmm_effective_year(year, torrent_title);
 
-    if let Some(meta) =
-        pick_best_dmm_db_candidate(pool, title, effective_year, media_type, episode_number).await
+    if let Some((provider_id, meta)) =
+        pick_best_dmm_db_candidate(pool, title, effective_year, media_type, episode_number).await?
     {
-        return Some(meta);
+        // A local match may come from a partial best-effort import too.
+        let repaired = try_ensure_media_for_import(
+            pool,
+            http,
+            &provider_id,
+            media_type,
+            tmdb_api_key,
+            tvdb_api_key,
+            ImportMediaOverrides {
+                title: Some(&meta.title),
+                year: meta.year,
+                poster: None,
+                background: None,
+                release_date: None,
+            },
+            None,
+            ImportMode::Checkpointed {
+                repairs,
+                cinemeta: cinemeta_fallback_enabled,
+            },
+        )
+        .await?;
+        return Ok(repaired.map(|id| crate::scrapers::SearchMeta {
+            media_id: crate::db::MediaId(id),
+            ..meta
+        }));
     }
 
-    let matches = crate::scrapers::metadata::search_import_matches(
+    let matches = crate::scrapers::metadata::search_dmm_matches(
         http,
         pool,
         title,
@@ -1021,11 +1165,10 @@ pub async fn search_meta_for_dmm_hashlist(
         tvdb_api_key,
         cinemeta_fallback_enabled,
     )
-    .await;
+    .await?;
 
-    let mut best: Option<(i32, crate::scrapers::SearchMeta)> = None;
-
-    for entry in matches {
+    let mut ranked = Vec::new();
+    for entry in &matches {
         let candidate_title = match entry.get("title").and_then(|v| v.as_str()) {
             Some(t) if !t.is_empty() => t,
             _ => continue,
@@ -1047,11 +1190,22 @@ pub async fn search_meta_for_dmm_hashlist(
             continue;
         }
 
-        let Some(meta_id) = dmm_import_meta_id(&entry) else {
+        let Some(meta_id) = dmm_import_meta_id(entry) else {
             continue;
         };
 
-        let media_id = ensure_media_for_import(
+        let mut score = crate::parser::max_similarity_ratio(title, candidate_title, &[]) as i32;
+        if effective_year.is_some() && candidate_year == effective_year {
+            score += 8;
+        }
+        if entry.get("imdb_id").and_then(|v| v.as_str()).is_some() {
+            score += 2;
+        }
+        ranked.push((score, meta_id, entry, candidate_title, candidate_year));
+    }
+    ranked.sort_by_key(|item| std::cmp::Reverse(item.0));
+    for (_, meta_id, entry, candidate_title, candidate_year) in ranked {
+        let Some(media_id) = try_ensure_media_for_import(
             pool,
             http,
             &meta_id,
@@ -1066,20 +1220,15 @@ pub async fn search_meta_for_dmm_hashlist(
                 year: candidate_year.or(effective_year),
             },
             None,
-            false,
+            ImportMode::Checkpointed {
+                repairs,
+                cinemeta: cinemeta_fallback_enabled,
+            },
         )
-        .await?;
-
-        let sim = crate::parser::max_similarity_ratio(title, candidate_title, &[]) as i32;
-        let mut score = sim;
-        if let Some(y) = effective_year
-            && candidate_year == Some(y)
-        {
-            score += 8;
-        }
-        if entry.get("imdb_id").and_then(|v| v.as_str()).is_some() {
-            score += 2;
-        }
+        .await?
+        else {
+            continue;
+        };
 
         let meta = crate::scrapers::SearchMeta {
             media_id: crate::db::MediaId(media_id),
@@ -1091,20 +1240,11 @@ pub async fn search_meta_for_dmm_hashlist(
             year: candidate_year.or(effective_year),
         };
 
-        if best
-            .as_ref()
-            .is_none_or(|(best_score, _)| score > *best_score)
-        {
-            best = Some((score, meta));
-        }
-    }
-
-    if let Some((_, meta)) = best {
-        return Some(meta);
+        return Ok(Some(meta));
     }
 
     debug!("media_resolve: no confident DMM match for '{title}' ({media_type})");
-    None
+    Ok(None)
 }
 
 /// Resolve media from a parsed title before persisting scraped streams.
@@ -1540,6 +1680,256 @@ async fn find_or_create_sports_stub_inner(
 mod prefetch_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn dmm_candidate_failures_are_not_empty_matches() {
+        let pool = PgPool::connect_lazy("postgresql://localhost/test").unwrap();
+        pool.close().await;
+        let http = reqwest::Client::new();
+        let result = search_meta_for_dmm_hashlist(
+            &pool,
+            &http,
+            "Fixture",
+            None,
+            false,
+            None,
+            None,
+            false,
+            None,
+            None,
+            &DmmRepairs::default(),
+        )
+        .await;
+        assert!(matches!(result, Err(JobError::Db(sqlx::Error::PoolClosed))));
+        let fallback = crate::scrapers::metadata::search_dmm_matches(
+            &http, &pool, "Fixture", None, "movie", None, None, false,
+        )
+        .await;
+        assert!(matches!(
+            fallback,
+            Err(JobError::Db(sqlx::Error::PoolClosed))
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires migrated TEST_DATABASE_URL"]
+    async fn dmm_repairs_retry_failures_reuse_success_and_skip_adult_ids() {
+        let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let title = format!("Fixture {}", uuid::Uuid::new_v4().simple());
+        let ext = format!("tt{}", uuid::Uuid::new_v4().as_u64_pair().0);
+        // Reject HTTPS locally so an unnecessary provider call fails this test.
+        let proxy = wiremock::MockServer::start().await;
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(proxy.uri()).unwrap())
+            .build()
+            .unwrap();
+        let repairs = DmmRepairs::default();
+        let import = |key, repairs| {
+            try_ensure_media_for_import(
+                &pool,
+                &http,
+                &ext,
+                "series",
+                key,
+                None,
+                ImportMediaOverrides {
+                    title: Some(&title),
+                    year: Some(2002),
+                    poster: None,
+                    background: None,
+                    release_date: None,
+                },
+                None,
+                ImportMode::Checkpointed {
+                    repairs,
+                    cinemeta: false,
+                },
+            )
+        };
+        assert!(matches!(
+            import(Some("fixture"), &repairs).await,
+            Err(JobError::Http(_))
+        ));
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM media WHERE title=$1")
+            .bind(&title)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        let id = import(None, &repairs).await.unwrap().unwrap();
+        assert_eq!(import(Some("fixture"), &repairs).await.unwrap(), Some(id));
+        let next_run = DmmRepairs::default();
+        assert!(matches!(
+            import(Some("fixture"), &next_run).await,
+            Err(JobError::Http(_))
+        ));
+        sqlx::query("UPDATE media SET adult=true WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            pick_best_dmm_db_candidate(&pool, &title, Some(2002), "series", None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(import(Some("fixture"), &next_run).await.unwrap(), None);
+        sqlx::query("DELETE FROM media WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires migrated TEST_DATABASE_URL"]
+    async fn dmm_child_failure_rolls_back_parent_before_retry() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let http = reqwest::Client::new();
+        let title = format!("DMM {}", uuid::Uuid::new_v4());
+        let ext = format!("tt{}", uuid::Uuid::new_v4().as_u64_pair().0);
+        let cache = ImportMetadataCache::new();
+        let import = || async {
+            let repairs = DmmRepairs::default();
+            try_ensure_media_for_import(
+                &pool,
+                &http,
+                &ext,
+                "movie",
+                None,
+                None,
+                ImportMediaOverrides {
+                    title: Some(&title),
+                    poster: Some("https://example.org/poster"),
+                    background: None,
+                    release_date: None,
+                    year: Some(2002),
+                },
+                Some(&cache),
+                ImportMode::Checkpointed {
+                    repairs: &repairs,
+                    cinemeta: false,
+                },
+            )
+            .await
+        };
+        // Fail first at external ID insertion, then after it has succeeded.
+        // Session-local shadow tables keep the failure isolated from other tests.
+        for (create, drop_table) in [
+            (
+                "CREATE TEMP TABLE media_external_id (LIKE public.media_external_id INCLUDING ALL, CHECK(false))",
+                "DROP TABLE pg_temp.media_external_id",
+            ),
+            (
+                "CREATE TEMP TABLE media_image (LIKE public.media_image INCLUDING ALL, CHECK(false))",
+                "DROP TABLE pg_temp.media_image",
+            ),
+        ] {
+            sqlx::query(create).execute(&pool).await.unwrap();
+            let error = import().await.unwrap_err();
+            let JobError::Db(error) = error else {
+                panic!("{error}")
+            };
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some("23514")
+            );
+            sqlx::query(drop_table).execute(&pool).await.unwrap();
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM media WHERE title=$1")
+                .bind(&title)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        let id = import().await.unwrap().unwrap();
+        sqlx::query("DELETE FROM media_image WHERE media_id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(import().await.unwrap(), Some(id));
+        let linked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM media_external_id e JOIN media_image i USING(media_id) WHERE e.media_id=$1)")
+            .bind(id).fetch_one(&pool).await.unwrap();
+        // Break only enrichment; public catalog results must retain the match.
+        sqlx::query("CREATE TEMP TABLE media_rating (unrelated int)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let search = |strict| {
+            crate::scrapers::metadata::search_import_db_matches(
+                &pool,
+                &title,
+                "movie",
+                Some(2002),
+                5,
+                strict,
+            )
+        };
+        let matches = search(false).await.unwrap();
+        assert_eq!(matches[0]["media_id"], id);
+        assert!(matches[0]["poster"].is_null());
+        assert!(search(true).await.is_err());
+        sqlx::query("DELETE FROM media WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(linked);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires migrated TEST_DATABASE_URL"]
+    async fn dmm_metadata_write_error_is_not_a_no_match() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET default_transaction_read_only = on")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let error = try_ensure_media_for_import(
+            &pool,
+            &reqwest::Client::new(),
+            "tmdb:998877665",
+            "movie",
+            None,
+            None,
+            ImportMediaOverrides {
+                title: Some("DMM write failure fixture"),
+                poster: None,
+                background: None,
+                release_date: None,
+                year: Some(2001),
+            },
+            Some(&ImportMetadataCache::new()),
+            ImportMode::Checkpointed {
+                repairs: &DmmRepairs::default(),
+                cinemeta: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        let JobError::Db(error) = error else {
+            panic!("{error}")
+        };
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("25006")
+        );
+    }
 
     #[test]
     fn normalize_bare_tmdb_id() {
