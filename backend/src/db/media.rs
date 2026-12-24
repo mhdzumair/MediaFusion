@@ -27,7 +27,7 @@ pub async fn search_media_candidates(
     title: &str,
     year: Option<i32>,
 ) -> Vec<MediaCandidate> {
-    try_search_media_candidates(pool, media_type, title, year)
+    try_search_media_candidates(pool, media_type, title, year, false)
         .await
         .unwrap_or_else(|e| {
             warn!("search_media_candidates title={title}: {e}");
@@ -40,6 +40,7 @@ pub(crate) async fn try_search_media_candidates(
     media_type: &str,
     title: &str,
     year: Option<i32>,
+    exclude_adult: bool,
 ) -> Result<Vec<MediaCandidate>, sqlx::Error> {
     let Some(mt) = MediaType::from_wire(media_type) else {
         return Ok(vec![]);
@@ -73,6 +74,7 @@ pub(crate) async fn try_search_media_candidates(
                ON mei.media_id = m.id
               AND mei.provider IN ('imdb', 'tmdb', 'tvdb', 'mal', 'kitsu')
         WHERE m.type = $1
+          AND (NOT $4 OR m.adult = false)
           AND (
               $3::int IS NULL
               OR (m.year IS NOT NULL AND m.year BETWEEN $3 - 1 AND $3 + 1)
@@ -93,6 +95,7 @@ pub(crate) async fn try_search_media_candidates(
     .bind(mt)
     .bind(title)
     .bind(year)
+    .bind(exclude_adult)
     .fetch_all(pool)
     .await
 }

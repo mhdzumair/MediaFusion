@@ -1,7 +1,6 @@
 //! AniList GraphQL metadata provider for anime (MAL bridge).
 
 use serde_json::{Value, json};
-use tracing::warn;
 
 use crate::db::{
     MediaType, NormalizedAkaTitle, NormalizedMetadata, NormalizedRating, NormalizedSeason,
@@ -54,6 +53,7 @@ query ($id: Int, $malId: Int) {
 pub async fn search(http: &reqwest::Client, query: &str, limit: usize) -> Vec<MetadataMatch> {
     search_import_anilist(http, query, limit)
         .await
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|entry| {
             let id = entry["id"].as_str()?;
@@ -79,32 +79,22 @@ pub async fn search_import_anilist(
     http: &reqwest::Client,
     query: &str,
     limit: usize,
-) -> Vec<Value> {
+) -> Result<Vec<Value>, super::JobError> {
     let variables = json!({ "search": query, "perPage": limit.min(20) });
     let body = json!({ "query": SEARCH_QUERY, "variables": variables });
 
-    let resp = match http
-        .post(ANILIST_URL)
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
-        Ok(r) => {
-            warn!("AniList search HTTP {}", r.status());
-            return vec![];
-        }
-        Err(e) => {
-            warn!("AniList search error: {e}");
-            return vec![];
-        }
-    };
+    let resp = super::provider_json(
+        http.post(ANILIST_URL)
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(15)),
+    )
+    .await?
+    .ok_or_else(super::invalid_response)?;
 
     let media = resp["data"]["Page"]["media"].as_array();
     media
         .map(|items| items.iter().filter_map(anilist_media_to_match).collect())
-        .unwrap_or_default()
+        .ok_or_else(super::invalid_response)
 }
 
 fn anilist_media_to_match(item: &Value) -> Option<Value> {
@@ -144,19 +134,59 @@ pub async fn fetch_by_id(http: &reqwest::Client, anilist_id: &str) -> Option<Nor
 }
 
 async fn fetch_detail(http: &reqwest::Client, variables: Value) -> Option<NormalizedMetadata> {
-    let body = json!({ "query": DETAIL_QUERY, "variables": variables });
-    let resp: Value = http
-        .post(ANILIST_URL)
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
+    fetch_detail_result(http, variables).await.ok().flatten()
+}
 
-    details_from_anilist_media(&resp["data"]["Media"])
+pub(super) async fn try_fetch_detail(
+    http: &reqwest::Client,
+    provider: &str,
+    id: &str,
+) -> Result<Option<NormalizedMetadata>, super::JobError> {
+    let Ok(id) = id.parse::<i32>() else {
+        return Ok(None);
+    };
+    fetch_detail_result(
+        http,
+        if provider == "mal" {
+            json!({"malId":id})
+        } else {
+            json!({"id":id})
+        },
+    )
+    .await
+}
+
+async fn fetch_detail_result(
+    http: &reqwest::Client,
+    variables: Value,
+) -> Result<Option<NormalizedMetadata>, super::JobError> {
+    let body = json!({ "query": DETAIL_QUERY, "variables": variables });
+    let Some(resp) = super::provider_json(
+        http.post(ANILIST_URL)
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(15)),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    if let Some(errors) = resp["errors"].as_array()
+        && !errors.is_empty()
+    {
+        if errors.iter().all(|e| e["status"] == 404) {
+            return Ok(None);
+        }
+        return Err(super::invalid_response());
+    }
+    let item = resp["data"]
+        .get("Media")
+        .ok_or_else(super::invalid_response)?;
+    if item.is_null() {
+        return Ok(None);
+    }
+    details_from_anilist_media(item)
+        .map(Some)
+        .ok_or_else(super::invalid_response)
 }
 
 fn details_from_anilist_media(item: &Value) -> Option<NormalizedMetadata> {

@@ -8,8 +8,60 @@ mod tmdb;
 mod trakt;
 mod tvdb;
 
+use crate::jobs::JobError;
 use serde_json::json;
 use sqlx::PgPool;
+
+// A missing resource is a valid miss. Transport, status and decoding errors
+// must reach checkpointed callers, without leaking provider keys in URLs.
+async fn provider_json(
+    request: reqwest::RequestBuilder,
+) -> Result<Option<serde_json::Value>, JobError> {
+    let response = request.send().await.map_err(reqwest::Error::without_url)?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let response = response
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?;
+    Ok(Some(
+        response.json().await.map_err(reqwest::Error::without_url)?,
+    ))
+}
+
+fn invalid_response() -> JobError {
+    JobError::other("Incomplete metadata provider response")
+}
+
+pub(super) async fn fetch_checkpointed(
+    http: &reqwest::Client,
+    ctx: &FetchCtx<'_>,
+    provider: &str,
+    id: &str,
+    series: bool,
+) -> Result<Option<NormalizedMetadata>, JobError> {
+    match provider {
+        "tmdb" => tmdb::try_fetch_by_id(http, ctx, id, series, true).await,
+        "imdb" => {
+            let meta = tmdb::try_find_by_external(http, ctx, "imdb_id", id, series, true).await?;
+            if meta.is_none() && ctx.cinemeta_fallback {
+                return imdb::try_cinemeta_fetch(http, id, series).await;
+            }
+            Ok(meta)
+        }
+        "tvdb" => {
+            if let Some(key) = ctx.tvdb_api_key
+                && let Some(meta) = tvdb::try_fetch_by_id(http, key, id, series, true).await?
+            {
+                return Ok(Some(meta));
+            }
+            tmdb::try_find_by_external(http, ctx, "tvdb_id", id, series, true).await
+        }
+        "mal" | "anilist" => anilist::try_fetch_detail(http, provider, id).await,
+        "kitsu" => kitsu::try_fetch_by_id(http, id, true).await,
+        _ => Ok(None),
+    }
+}
 
 pub use crate::db::{NormalizedEpisode, NormalizedMetadata, NormalizedSeason};
 pub use keys::{MetadataServerKeys, ResolvedMetadataKeys, resolve_metadata_keys};
@@ -352,7 +404,7 @@ pub(super) async fn search_dmm_matches(
     tmdb_api_key: Option<&str>,
     tvdb_api_key: Option<&str>,
     cinemeta_fallback_enabled: bool,
-) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+) -> Result<Vec<serde_json::Value>, JobError> {
     let opts = import_options(
         title,
         year,
@@ -491,7 +543,8 @@ pub(super) async fn search_import_db_matches(
     };
 
     let candidates =
-        crate::db::media::try_search_media_candidates(pool, media_type, title, year).await?;
+        crate::db::media::try_search_media_candidates(pool, media_type, title, year, strict)
+            .await?;
     let mut results = Vec::with_capacity(candidates.len().min(limit));
     let mut eligible = Vec::new();
 
@@ -764,6 +817,34 @@ pub(crate) fn year_matches(query: Option<i32>, item: Option<i32>) -> bool {
 
 #[cfg(test)]
 mod parse_tests {
+    #[tokio::test]
+    async fn dmm_provider_misses_are_distinct_from_retryable_errors() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        let http = reqwest::Client::new();
+        for (route, status) in [
+            ("missing", 404),
+            ("limited", 429),
+            ("outage", 503),
+            ("malformed", 200),
+        ] {
+            Mock::given(path(format!("/{route}")))
+                .respond_with(ResponseTemplate::new(status).set_body_string("not JSON"))
+                .mount(&server)
+                .await;
+            let result = super::provider_json(
+                http.get(format!("{}/{route}?api_key=private-fixture", server.uri())),
+            )
+            .await;
+            if status == 404 {
+                assert!(result.unwrap().is_none());
+            } else {
+                let err = result.unwrap_err();
+                assert!(err.is_transient());
+                assert!(!err.to_string().contains("private-fixture"));
+            }
+        }
+    }
     use super::{parse_import_meta_id, year_matches};
 
     #[test]

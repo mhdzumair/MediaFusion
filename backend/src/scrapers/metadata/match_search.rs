@@ -178,7 +178,7 @@ pub(super) async fn search_matches_by_title_single(
     opts: &MediaMatchSearchOptions<'_>,
     limit: usize,
     strict: bool,
-) -> Result<Vec<Value>, sqlx::Error> {
+) -> Result<Vec<Value>, super::JobError> {
     let meta_type = normalize_meta_type(opts.media_type);
 
     if meta_type == "sports" {
@@ -247,9 +247,21 @@ pub(super) async fn search_matches_by_title_single(
         opts,
         &mut results,
         &mut seen,
+        strict,
     )
-    .await;
+    .await?;
     Ok(results)
+}
+
+fn provider_matches<T>(
+    result: Result<Vec<T>, super::JobError>,
+    strict: bool,
+) -> Result<Vec<T>, super::JobError> {
+    if strict {
+        result
+    } else {
+        Ok(result.unwrap_or_default())
+    }
 }
 
 async fn append_external_title_matches(
@@ -262,7 +274,8 @@ async fn append_external_title_matches(
     opts: &MediaMatchSearchOptions<'_>,
     results: &mut Vec<Value>,
     seen: &mut HashSet<String>,
-) {
+    strict: bool,
+) -> Result<(), super::JobError> {
     let is_series = meta_type == "series";
     let media_type = if is_series { "series" } else { "movie" };
     let ctx = fetch_ctx(opts);
@@ -279,7 +292,10 @@ async fn append_external_title_matches(
     };
 
     if opts.cinemeta_fallback_enabled {
-        for m in imdb::search(http, title, year, is_series, limit).await {
+        for m in provider_matches(
+            imdb::try_search(http, title, year, is_series, limit).await,
+            strict,
+        )? {
             let imdb_id = m.external_id;
             if push_match(
                 results,
@@ -294,23 +310,31 @@ async fn append_external_title_matches(
                 }),
             ) && results.len() >= limit
             {
-                return;
+                return Ok(());
             }
         }
     }
 
     if let Some(tvdb_key) = opts.tvdb_api_key {
-        for entry in tvdb::search_import_tvdb(http, tvdb_key, title, media_type, limit).await {
+        for entry in provider_matches(
+            tvdb::search_import_tvdb(http, tvdb_key, title, media_type, limit).await,
+            strict,
+        )? {
             if push_match(results, seen, entry) && results.len() >= limit {
-                return;
+                return Ok(());
             }
         }
     }
 
     if opts.tmdb_api_key.is_some() {
-        for m in tmdb::search(http, &ctx, title, year, is_series, limit).await {
-            let entry = if let Some(meta) =
-                fetch_normalized(http, &ctx, "tmdb", &m.external_id, is_series).await
+        for m in provider_matches(
+            tmdb::try_search(http, &ctx, title, year, is_series, limit).await,
+            strict,
+        )? {
+            // DMM fetches the full guide only for the selected candidate.
+            let entry = if !strict
+                && let Some(meta) =
+                    fetch_normalized(http, &ctx, "tmdb", &m.external_id, is_series).await
             {
                 import_match_from_normalized(&meta, media_type)
             } else {
@@ -324,23 +348,28 @@ async fn append_external_title_matches(
                 })
             };
             if push_match(results, seen, entry) && results.len() >= limit {
-                return;
+                return Ok(());
             }
         }
     }
 
     if meta_type == "series" {
-        for entry in anilist::search_import_anilist(http, title, limit).await {
+        for entry in provider_matches(
+            anilist::search_import_anilist(http, title, limit).await,
+            strict,
+        )? {
             if push_match(results, seen, entry) && results.len() >= limit {
-                return;
+                return Ok(());
             }
         }
-        for entry in kitsu::search_import_kitsu(http, title, limit).await {
+        for entry in provider_matches(kitsu::search_import_kitsu(http, title, limit).await, strict)?
+        {
             if push_match(results, seen, entry) && results.len() >= limit {
-                return;
+                return Ok(());
             }
         }
     }
+    Ok(())
 }
 
 async fn search_user_accessible_db_matches(

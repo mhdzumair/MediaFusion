@@ -22,29 +22,33 @@ pub async fn fetch_by_id(
     }
 
     if ctx.cinemeta_fallback {
-        return cinemeta_fetch(http, imdb_id, is_series).await;
+        return try_cinemeta_fetch(http, imdb_id, is_series)
+            .await
+            .ok()
+            .flatten();
     }
     None
 }
 
-async fn cinemeta_fetch(
+pub(super) async fn try_cinemeta_fetch(
     http: &reqwest::Client,
     imdb_id: &str,
     is_series: bool,
-) -> Option<NormalizedMetadata> {
+) -> Result<Option<NormalizedMetadata>, super::JobError> {
     let kind = if is_series { "series" } else { "movie" };
     let url = format!("https://v3-cinemeta.strem.io/meta/{kind}/{imdb_id}.json");
-    let data: Value = http
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
-    let meta = &data["meta"];
+    let Some(data) =
+        super::provider_json(http.get(&url).timeout(std::time::Duration::from_secs(10))).await?
+    else {
+        return Ok(None);
+    };
+    let meta = data.get("meta").ok_or_else(super::invalid_response)?;
+    if meta.is_null() {
+        return Ok(None);
+    }
     parse_cinemeta_meta(meta, imdb_id, is_series)
+        .map(Some)
+        .ok_or_else(super::invalid_response)
 }
 
 fn parse_cinemeta_meta(meta: &Value, imdb_id: &str, is_series: bool) -> Option<NormalizedMetadata> {
@@ -148,24 +152,28 @@ pub async fn search(
     is_series: bool,
     limit: usize,
 ) -> Vec<MetadataMatch> {
+    try_search(http, title, year, is_series, limit)
+        .await
+        .unwrap_or_default()
+}
+
+pub(super) async fn try_search(
+    http: &reqwest::Client,
+    title: &str,
+    year: Option<i32>,
+    is_series: bool,
+    limit: usize,
+) -> Result<Vec<MetadataMatch>, super::JobError> {
     let kind = if is_series { "series" } else { "movie" };
     let encoded = urlencoding::encode(title);
     let url = format!("https://v3-cinemeta.strem.io/catalog/{kind}/top/search={encoded}.json");
 
-    let Ok(resp) = http
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-    else {
-        return vec![];
-    };
-    let Ok(data) = resp.json::<Value>().await else {
-        return vec![];
-    };
-    let Some(metas) = data["metas"].as_array() else {
-        return vec![];
-    };
+    let data = super::provider_json(http.get(&url).timeout(std::time::Duration::from_secs(10)))
+        .await?
+        .ok_or_else(super::invalid_response)?;
+    let metas = data["metas"]
+        .as_array()
+        .ok_or_else(super::invalid_response)?;
 
     let mut matches = Vec::new();
     for m in metas {
@@ -203,7 +211,7 @@ pub async fn search(
             poster_url,
         });
     }
-    matches
+    Ok(matches)
 }
 
 pub async fn search_single(

@@ -366,7 +366,8 @@ async fn store_torrent_stream(
     tvdb_api_key: Option<&str>,
     cinemeta_fallback: bool,
     keyword_filters: &KeywordFilterCache,
-) -> Result<bool, sqlx::Error> {
+    repairs: &media_resolve::DmmRepairs,
+) -> Result<bool, JobError> {
     // An existing hash may still need its media link repaired by the store.
     if keyword_filters.matches_blocked_keyword(&entry.filename) {
         return Ok(false);
@@ -393,6 +394,7 @@ async fn store_torrent_stream(
         cinemeta_fallback,
         Some(entry.filename.as_str()),
         parsed.episodes.first().copied(),
+        repairs,
     )
     .await?
     else {
@@ -514,6 +516,7 @@ async fn process_commit(
     cinemeta_fallback: bool,
     github_token: Option<&str>,
     keyword_filters: &KeywordFilterCache,
+    repairs: &media_resolve::DmmRepairs,
 ) -> Result<CommitStats, JobError> {
     let commit_url = format!(
         "https://api.github.com/repos/{}/{}/commits/{}",
@@ -602,7 +605,7 @@ async fn process_commit(
                 if ctx.is_cancelled() {
                     return Err(JobError::Cancelled);
                 }
-                Ok(store_torrent_stream(
+                store_torrent_stream(
                     pool,
                     http,
                     entry,
@@ -610,8 +613,9 @@ async fn process_commit(
                     tvdb_api_key,
                     cinemeta_fallback,
                     keyword_filters,
+                    repairs,
                 )
-                .await?)
+                .await
             },
             |done| async move {
                 redis
@@ -945,6 +949,7 @@ async fn run_ingestion(
     tvdb_api_key: Option<&str>,
     cinemeta_fallback: bool,
     keyword_filters: &KeywordFilterCache,
+    repairs: &media_resolve::DmmRepairs,
 ) -> Result<RunStats, JobError> {
     let github_token = app_cfg.dmm_hashlist_github_token.as_deref();
     let mut stats = RunStats::default();
@@ -991,6 +996,7 @@ async fn run_ingestion(
                     cinemeta_fallback,
                     github_token,
                     keyword_filters,
+                    repairs,
                 )
                 .await?;
                 advance_cursor(redis, &mut cursor, commit_sha).await?;
@@ -1088,6 +1094,7 @@ async fn run_ingestion(
                 cinemeta_fallback,
                 github_token,
                 keyword_filters,
+                repairs,
             )
             .await
             {
@@ -1169,6 +1176,7 @@ impl JobHandler for DmmHashlistScraper {
             .unwrap_or_default();
 
         let mut totals = RunStats::default();
+        let repairs = media_resolve::DmmRepairs::default();
 
         if full {
             for _ in 0..FULL_INGEST_MAX_ITERATIONS {
@@ -1186,6 +1194,7 @@ impl JobHandler for DmmHashlistScraper {
                     tvdb_api_key,
                     cinemeta_fallback,
                     &kf,
+                    &repairs,
                 )
                 .await?;
                 totals.absorb(&iteration_stats);
@@ -1211,6 +1220,7 @@ impl JobHandler for DmmHashlistScraper {
                 tvdb_api_key,
                 cinemeta_fallback,
                 &kf,
+                &repairs,
             )
             .await?;
             totals.absorb(&iteration_stats);
@@ -1260,7 +1270,9 @@ mod tests {
         };
         let http = reqwest::Client::new();
         let filters = KeywordFilterCache::default();
-        let store = || store_torrent_stream(&pool, &http, &entry, None, None, false, &filters);
+        let repairs = media_resolve::DmmRepairs::default();
+        let store =
+            || store_torrent_stream(&pool, &http, &entry, None, None, false, &filters, &repairs);
         assert!(store().await.unwrap());
         let stream_id: i32 =
             sqlx::query_scalar("SELECT stream_id FROM torrent_stream WHERE info_hash=$1")
