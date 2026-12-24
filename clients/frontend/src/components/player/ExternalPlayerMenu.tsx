@@ -44,6 +44,13 @@ const EXTERNAL_PLAYERS: ExternalPlayer[] = [
     platforms: ['desktop', 'mobile', 'tv'],
   },
   {
+    name: 'Movento',
+    icon: <Tv className="h-4 w-4" />,
+    protocol: 'movento://x-callback-url/play?url=',
+    description: 'Movento (Apple TV, iOS, Mac)',
+    platforms: ['desktop', 'mobile', 'tv'],
+  },
+  {
     name: 'mpv',
     icon: <MonitorPlay className="h-4 w-4" />,
     protocol: 'mpv://',
@@ -80,6 +87,8 @@ function buildPlayerUrl(player: ExternalPlayer, streamUrl: string): string {
     case 'VLC':
       return `${player.protocol}${streamUrl}`
     case 'Infuse':
+      return `${player.protocol}${encodeURIComponent(streamUrl)}`
+    case 'Movento':
       return `${player.protocol}${encodeURIComponent(streamUrl)}`
     case 'mpv':
       // mpv-handler expects the URL without encoding
@@ -146,7 +155,9 @@ export function ExternalPlayerMenu({
 
   const handlePlayerClick = useCallback(
     (player: ExternalPlayer, useMediaflow = false) => {
-      const targetUrl = useMediaflow && mediaflowUrl ? mediaflowUrl : streamUrl
+      const viaMediaflow = useMediaflow && !!mediaflowUrl
+      const targetUrl = viaMediaflow ? mediaflowUrl : streamUrl
+      const copyUrl = viaMediaflow ? handleCopyMediaflowUrl : handleCopyUrl
       const url = buildPlayerUrl(player, targetUrl)
 
       // Use iframe-based approach for more reliable protocol handling
@@ -192,7 +203,7 @@ export function ExternalPlayerMenu({
             title: `${player.name} may not have opened`,
             description: `If the player didn't launch, try using "Copy URL" and paste it into your player.${handlerNote}`,
             action: (
-              <Button variant="outline" size="sm" onClick={handleCopyUrl}>
+              <Button variant="outline" size="sm" onClick={copyUrl}>
                 <Copy className="mr-1 h-3 w-3" />
                 Copy URL
               </Button>
@@ -201,7 +212,7 @@ export function ExternalPlayerMenu({
         }
       }, 500)
     },
-    [streamUrl, mediaflowUrl, toast, handleCopyUrl],
+    [streamUrl, mediaflowUrl, toast, handleCopyUrl, handleCopyMediaflowUrl],
   )
 
   const buttonClass =

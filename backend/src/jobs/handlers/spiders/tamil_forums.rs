@@ -670,7 +670,7 @@ impl JobHandler for TamilMvCrawl {
     async fn run(&self, args: Self::Args, ctx: JobCtx) -> Result<(), JobError> {
         let (pages, start_page) = parse_listing_page_args(&args);
         let root = crate::scrapers::scraper_config::load(&ctx.state).await;
-        let homepage = spider_homepage("tamilmv", "https://www.1tamilmv.observer", &root);
+        let homepage = spider_homepage("tamilmv", "https://www.1tamilmv.fi", &root);
         let catalogs = load_catalogs("tamilmv", &root);
         scrape_tamil_forum(
             "tamilmv", "TamilMV", &homepage, &catalogs, pages, start_page, &ctx,
@@ -817,8 +817,8 @@ mod tests {
     fn rollback_detection_is_shared_by_both_tamil_forums() {
         let cases = [
             (
-                "https://www.1tamilmv.pizza/index.php?/forums/forum/49-web-hd/page/11/",
-                "https://www.1tamilmv.pizza/index.php?/forums/forum/49-web-hd/",
+                "https://www.1tamilmv.fi/index.php?/forums/forum/49-web-hd/page/11/",
+                "https://www.1tamilmv.fi/index.php?/forums/forum/49-web-hd/",
             ),
             (
                 "https://1tamilblasters.example/index.php?/forums/forum/15-tamil-hdrips/page/11/",
