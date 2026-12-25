@@ -410,6 +410,10 @@ impl JobHandler for SportVideoCrawl {
 
                 if media_id > 0 {
                     media_resolve::link_to_catalogs(pool, media_id, &[detected_category]).await;
+                    if detected_category == "fighting" {
+                        media_resolve::link_fighting_genre(pool, media_id, &block.title, "MOVIE")
+                            .await;
+                    }
                 }
 
                 let meta = SearchMeta {
