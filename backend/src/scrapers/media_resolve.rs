@@ -415,6 +415,16 @@ pub async fn link_genre(
     crate::db::link_genre(pool, media_id, genre_name, media_type).await;
 }
 
+/// Link a UFC or WWE event to the genre that the fighting catalog filters on.
+pub async fn link_fighting_genre(pool: &PgPool, media_id: i32, title: &str, media_type: &str) {
+    let brand = crate::parser::detect_fighting_brand(title);
+    if matches!(brand, "UFC" | "WWE")
+        && let Some(mt) = wire_media_type(media_type)
+    {
+        link_genre(pool, media_id, brand, mt).await;
+    }
+}
+
 pub struct ImportMediaOverrides<'a> {
     pub title: Option<&'a str>,
     pub poster: Option<&'a str>,
@@ -1328,11 +1338,12 @@ pub async fn resolve_fighting_media(
         .await
     {
         link_to_catalogs(pool, media.id, &[catalog]).await;
+        link_fighting_genre(pool, media.id, title, media_type).await;
         return Some(media.id);
     }
 
     let brand_poster = crate::poster::sports::random_poster_for_fighting_title(title);
-    find_or_create_sports_stub(
+    let media_id = find_or_create_sports_stub(
         pool,
         &lookup_title,
         year,
@@ -1340,7 +1351,9 @@ pub async fn resolve_fighting_media(
         media_type,
         catalog,
     )
-    .await
+    .await?;
+    link_fighting_genre(pool, media_id, title, media_type).await;
+    Some(media_id)
 }
 
 /// Find or create a minimal media stub for a sports event, skipping any external
