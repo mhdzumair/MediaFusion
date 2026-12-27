@@ -449,7 +449,7 @@ async fn handle_catalog(
         let nudity_part = nudity_excludes.join(",");
         let cert_part = cert_excludes.join(",");
         Some(format!(
-            "catalog:{media_type}:{catalog_id}:{}:{}:{}:{}:{}:{}:{}:kf{kf_ver}",
+            "catalog:v2:{media_type}:{catalog_id}:{}:{}:{}:{}:{}:{}:{}:kf{kf_ver}",
             extra.skip, genre_part, search_part, nudity_part, cert_part, sort, sort_dir,
         ))
     };
