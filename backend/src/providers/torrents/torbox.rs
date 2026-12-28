@@ -418,20 +418,33 @@ async fn ready_playback_from_mylist(
     season: Option<i32>,
     episode: Option<i32>,
 ) -> Result<(String, Vec<ProviderFile>), ProviderError> {
-    // A create response identifies the new torrent: avoid fetching an entire
-    // account's file lists just to resolve this one item.
-    let mylist = get_mylist(http, token, torrent_id, forward).await?;
-    // A cached equivalent may omit the requested hash even in alternative_hashes.
-    let selected = match torrent_id {
-        Some(id) => torrent_entries(&mylist)
-            .iter()
-            .find(|entry| entry["id"].as_i64() == Some(id)),
-        None => find_playback_torrent(&mylist, info_hash),
+    // A cached torrent can take a moment to appear after creation. Only poll its ID.
+    let delays: &[u64] = if torrent_id.is_some() {
+        &[0, 500, 1000, 2000]
+    } else {
+        &[0]
     };
-    if let Some(torrent) = selected.filter(|t| torrent_is_ready(t)) {
-        return build_download_link_from_torrent(
-            token, torrent, filename, file_index, season, episode,
-        );
+    for &delay in delays {
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        let mylist = get_mylist(http, token, torrent_id, forward).await?;
+        // A cached equivalent may omit the requested hash even in alternative_hashes.
+        let selected = match torrent_id {
+            Some(id) => torrent_entries(&mylist)
+                .iter()
+                .find(|entry| entry["id"].as_i64() == Some(id)),
+            None => find_playback_torrent(&mylist, info_hash),
+        };
+        if let Some(torrent) = selected.filter(|t| torrent_is_ready(t))
+            && torrent["files"]
+                .as_array()
+                .is_some_and(|files| !files.is_empty())
+        {
+            return build_download_link_from_torrent(
+                token, torrent, filename, file_index, season, episode,
+            );
+        }
     }
     Err(ProviderError::api(
         "Torrent is queued on TorBox but not yet downloaded",
@@ -908,32 +921,34 @@ mod tests {
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
-    #[tokio::test]
-    async fn newly_created_cached_torrent_fetches_only_its_own_details() {
+    async fn cached_lookup(
+        responses: Vec<(u16, serde_json::Value)>,
+    ) -> Result<(String, Vec<super::ProviderFile>), super::ProviderError> {
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
             matchers::{method, path, query_param},
         };
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/proxy/forward"))
-            .and(query_param(
-                "d",
-                format!(
-                    "{}/torrents/mylist?id=42&bypass_cache=true",
-                    super::BASE_URL
-                ),
-            ))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"success":true,"data":ready_torrent()})),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
+        let expected = responses.len();
+        for (status, body) in responses {
+            Mock::given(method("GET"))
+                .and(path("/proxy/forward"))
+                .and(query_param(
+                    "d",
+                    format!(
+                        "{}/torrents/mylist?id=42&bypass_cache=true",
+                        super::BASE_URL
+                    ),
+                ))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
         let forward = super::MediaFlowForward::new(&server.uri(), "test-password");
         let http = crate::util::http::build_debrid(None, 30);
-        let (url, files) = super::ready_playback_from_mylist(
+        let result = super::ready_playback_from_mylist(
             &http,
             "token",
             "different-requested-hash",
@@ -944,10 +959,71 @@ mod tests {
             Some(4),
             Some(8),
         )
+        .await;
+        assert_eq!(server.received_requests().await.unwrap().len(), expected);
+        result
+    }
+
+    #[tokio::test]
+    async fn newly_created_cached_torrent_fetches_only_its_own_details() {
+        let (url, files) = cached_lookup(vec![(
+            200,
+            serde_json::json!({"success":true,"data":ready_torrent()}),
+        )])
         .await
         .unwrap();
         assert!(url.contains("file_id=18"));
         assert_eq!(files.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cached_torrent_appears_after_initial_miss() {
+        use serde_json::json;
+        let (url, _) = cached_lookup(vec![
+            (404, json!({"success":false,"error":"ITEM_NOT_FOUND"})),
+            (200, json!({"data":ready_torrent()})),
+        ])
+        .await
+        .unwrap();
+        assert!(url.contains("torrent_id=42&file_id=18"));
+    }
+
+    #[tokio::test]
+    async fn cached_torrent_waits_for_completion_presence_and_files() {
+        use serde_json::json;
+        let mut unfinished = ready_torrent();
+        unfinished["download_finished"] = json!(false);
+        let mut unavailable = ready_torrent();
+        unavailable["download_present"] = json!(false);
+        let mut empty = ready_torrent();
+        empty["files"] = json!([]);
+        let (url, _) = cached_lookup(vec![
+            (200, json!({"data":unfinished})),
+            (200, json!({"data":unavailable})),
+            (200, json!({"data":empty})),
+            (200, json!({"data":ready_torrent()})),
+        ])
+        .await
+        .unwrap();
+        assert!(url.contains("file_id=18"));
+    }
+
+    #[tokio::test]
+    async fn cached_torrent_stops_after_three_retries() {
+        let missing = serde_json::json!({"success":false,"error":"ITEM_NOT_FOUND"});
+        let error = cached_lookup(vec![(404, missing); 4]).await.unwrap_err();
+        assert_eq!(error.video_file(), "torrent_not_downloaded.mp4");
+    }
+
+    #[tokio::test]
+    async fn cached_torrent_does_not_retry_auth_errors() {
+        let error = cached_lookup(vec![(
+            401,
+            serde_json::json!({"success":false,"error":"NO_AUTH"}),
+        )])
+        .await
+        .unwrap_err();
+        assert_eq!(error.video_file(), "invalid_token.mp4");
     }
 
     #[test]
