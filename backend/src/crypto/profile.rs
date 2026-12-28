@@ -243,6 +243,22 @@ pub fn merge_secrets(config: &mut Value, secrets: &Value) {
         }
     }
 
+    // RPDB key. v5 profiles keep it with the secrets until they are saved again.
+    for rpc_key in ["rpc", "rpdb_config"] {
+        if let Some(rpc_secrets) = secrets_obj.get(rpc_key).and_then(Value::as_object) {
+            let target = ["rpc", "rpdb_config"]
+                .into_iter()
+                .find(|k| config_obj.contains_key(*k))
+                .unwrap_or(rpc_key);
+            let entry = config_obj
+                .entry(target)
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(rpc) = entry.as_object_mut() {
+                rpc.extend(rpc_secrets.clone());
+            }
+        }
+    }
+
     // EasyNews credentials (stored under "enc" or "easynews_config")
     for enc_key in ["enc", "easynews_config"] {
         if let Some(enc_secrets) = secrets_obj.get(enc_key).and_then(|v| v.as_object())
@@ -491,5 +507,20 @@ pub async fn clear_provider_token(
     let cache_key = format!("{REDIS_KEY_PREFIX}{uuid}");
     if let Err(e) = redis.del::<(), _>(cache_key).await {
         warn!("clear_provider_token: Redis invalidation failed uuid={uuid}: {e}");
+    }
+}
+
+#[cfg(test)]
+mod rpdb_secret_tests {
+    use super::merge_secrets;
+    use serde_json::json;
+
+    #[test]
+    fn rpdb_key_is_restored_from_secrets() {
+        for (stored, secret) in [("rpc", "rpc"), ("rpc", "rpdb_config")] {
+            let mut config = json!({stored: {}});
+            merge_secrets(&mut config, &json!({secret: {"ak": "secret-key"}}));
+            assert_eq!(config, json!({"rpc": {"ak": "secret-key"}}));
+        }
     }
 }

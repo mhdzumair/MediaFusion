@@ -683,11 +683,11 @@ impl UserData {
             .unwrap_or(false)
     }
 
-    /// RPDB API key from profile config (`rpdb_config.api_key`).
+    /// RPDB API key from profile config (`rpc.ak`, or `rpdb_config.api_key`).
     pub fn rpdb_api_key(&self) -> Option<&str> {
         self.rpdb_config
             .as_ref()
-            .and_then(|cfg| cfg.get("api_key"))
+            .and_then(|cfg| cfg.get("ak").or_else(|| cfg.get("api_key")))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
     }
@@ -910,6 +910,15 @@ mod tests {
     fn token_providers_use_api_tokens() {
         for service in ["realdebrid", "torbox", "seedr", "pikpak", "debrider"] {
             assert!(provider(service).uses_api_token(), "{service}");
+        }
+    }
+
+    #[test]
+    fn rpdb_key_is_read_under_both_saved_names() {
+        for field in ["ak", "api_key"] {
+            let user_data: UserData =
+                serde_json::from_value(serde_json::json!({"rpc": {field: "secret-key"}})).unwrap();
+            assert_eq!(user_data.rpdb_api_key(), Some("secret-key"), "{field}");
         }
     }
 }

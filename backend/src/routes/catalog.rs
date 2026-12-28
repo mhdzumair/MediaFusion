@@ -449,7 +449,7 @@ async fn handle_catalog(
         let nudity_part = nudity_excludes.join(",");
         let cert_part = cert_excludes.join(",");
         Some(format!(
-            "catalog:{media_type}:{catalog_id}:{}:{}:{}:{}:{}:{}:{}:kf{kf_ver}",
+            "catalog:v2:{media_type}:{catalog_id}:{}:{}:{}:{}:{}:{}:{}:kf{kf_ver}",
             extra.skip, genre_part, search_part, nudity_part, cert_part, sort, sort_dir,
         ))
     };
@@ -500,15 +500,34 @@ async fn handle_catalog(
         .await
     };
 
-    let mut metas = rows_to_metas(rows, &state.config.poster_host_url, &kf);
-    rpdb::apply_rpdb_posters(&mut metas, &user_data, media_type);
-    let response = serde_json::to_value(&metas).unwrap_or_else(|_| json!({"metas":[]}));
+    let metas = rows_to_metas(rows, &state.config.poster_host_url, &kf);
+    let (cacheable, response) = split_catalog_response(metas, &user_data, media_type);
 
     if let Some(ref key) = cache_key {
-        cache::set_json(&state.redis, key, &response, state.config.catalog_cache_ttl).await;
+        cache::set_json(
+            &state.redis,
+            key,
+            &cacheable,
+            state.config.catalog_cache_ttl,
+        )
+        .await;
     }
 
     Json(response).into_response()
+}
+
+/// Returns the value to cache and the value to send to this user.
+fn split_catalog_response(
+    mut metas: Metas,
+    user_data: &UserData,
+    media_type: &str,
+) -> (serde_json::Value, serde_json::Value) {
+    let to_value = |m: &Metas| serde_json::to_value(m).unwrap_or_else(|_| json!({"metas":[]}));
+    // Cache before the overlay: poster URLs carry the user's RPDB key and
+    // public catalog keys are shared.
+    let cacheable = to_value(&metas);
+    rpdb::apply_rpdb_posters(&mut metas, user_data, media_type);
+    (cacheable, to_value(&metas))
 }
 
 // ─── Route handlers ───────────────────────────────────────────────────────────
@@ -546,4 +565,31 @@ pub async fn user_catalog(
     handle_catalog(state, user_data, &media_type, &rest)
         .await
         .into_response()
+}
+
+#[cfg(test)]
+mod rpdb_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cached_catalog_never_holds_a_users_rpdb_key() {
+        let user_data: UserData =
+            serde_json::from_value(json!({"rpc": {"api_key": "secret-key"}})).unwrap();
+        let metas = Metas {
+            metas: vec![MetaPreview {
+                id: "tt0111161".to_string(),
+                media_type: "movie".to_string(),
+                name: "Example".to_string(),
+                release_info: None,
+                poster: Some("https://posters.invalid/poster/movie/tt0111161.jpg".to_string()),
+                background: None,
+                description: None,
+            }],
+        };
+
+        let (cached, sent) = split_catalog_response(metas, &user_data, "movie");
+
+        assert!(sent.to_string().contains("secret-key"), "{sent}");
+        assert!(!cached.to_string().contains("secret-key"), "{cached}");
+    }
 }
