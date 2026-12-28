@@ -686,10 +686,11 @@ impl RunStats {
     }
 }
 
+/// Publish progress and report whether both backfill and incremental work are complete.
 async fn write_dmm_status(
     redis: &fred::clients::Client,
     app_cfg: &AppConfig,
-) -> Result<(), JobError> {
+) -> Result<bool, JobError> {
     let latest_commit_sha: Option<String> = redis.get(LATEST_SHA_KEY).await.map_err(redis_error)?;
     let cursor = read_cursor(redis).await?;
     let backfill_next_raw: Option<String> =
@@ -729,7 +730,8 @@ async fn write_dmm_status(
     redis
         .set::<(), _, _>(STATUS_KEY, payload.as_str(), None, None, false)
         .await
-        .map_err(redis_error)
+        .map_err(redis_error)?;
+    Ok(backfill_complete && cursor.is_none())
 }
 
 async fn reset_checkpoints(redis: &fred::clients::Client) -> Result<(), JobError> {
@@ -1198,14 +1200,8 @@ impl JobHandler for DmmHashlistScraper {
                 )
                 .await?;
                 totals.absorb(&iteration_stats);
-                write_dmm_status(redis, app_cfg).await?;
-
-                let backfill_sha: Option<String> =
-                    redis.get(BACKFILL_SHA_KEY).await.unwrap_or(None);
-                if backfill_sha.as_deref() == Some(BACKFILL_DONE) {
-                    break;
-                }
-                if !iteration_stats.made_progress() {
+                let complete = write_dmm_status(redis, app_cfg).await?;
+                if complete || !iteration_stats.made_progress() {
                     break;
                 }
             }
@@ -1533,6 +1529,7 @@ mod tests {
             .unwrap();
         for key in [
             CURSOR_KEY,
+            BACKFILL_SHA_KEY,
             LATEST_SHA_KEY,
             OFFSETS_KEY,
             PROCESSED_FILES_KEY,
@@ -1557,6 +1554,10 @@ mod tests {
             .await;
         redis
             .set::<(), _, _>(LATEST_SHA_KEY, "start", None, None, false)
+            .await
+            .unwrap();
+        redis
+            .set::<(), _, _>(BACKFILL_SHA_KEY, BACKFILL_DONE, None, None, false)
             .await
             .unwrap();
         for expected in ["left", "right", "merge"] {
@@ -1589,9 +1590,10 @@ mod tests {
             advance_cursor(&redis, &mut cursor, expected.into())
                 .await
                 .unwrap();
-            write_dmm_status(&redis, &AppConfig::from_env())
+            let complete = write_dmm_status(&redis, &AppConfig::from_env())
                 .await
                 .unwrap();
+            assert_eq!(complete, expected == "merge");
         }
         assert_eq!(
             redis.get::<String, _>(LATEST_SHA_KEY).await.unwrap(),
@@ -1626,7 +1628,12 @@ mod tests {
             None
         );
         redis
-            .del::<(), _>(vec![LATEST_SHA_KEY, STATUS_KEY, PROCESSED_FILES_KEY])
+            .del::<(), _>(vec![
+                LATEST_SHA_KEY,
+                STATUS_KEY,
+                PROCESSED_FILES_KEY,
+                BACKFILL_SHA_KEY,
+            ])
             .await
             .unwrap();
     }
