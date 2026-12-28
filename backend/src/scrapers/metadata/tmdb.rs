@@ -1,5 +1,6 @@
 //! TMDB metadata provider — movies, series, seasons, and episodes.
 
+use super::{JobError, invalid_response, provider_json};
 use std::collections::HashSet;
 
 use futures::stream::{self, StreamExt};
@@ -43,30 +44,41 @@ pub async fn fetch_by_id(
     external_id: &str,
     is_series: bool,
 ) -> Option<NormalizedMetadata> {
-    let api_key = ctx.tmdb_api_key?;
+    try_fetch_by_id(http, ctx, external_id, is_series, false)
+        .await
+        .ok()
+        .flatten()
+}
+
+pub(super) async fn try_fetch_by_id(
+    http: &reqwest::Client,
+    ctx: &FetchCtx<'_>,
+    external_id: &str,
+    is_series: bool,
+    strict: bool,
+) -> Result<Option<NormalizedMetadata>, JobError> {
+    let Some(api_key) = ctx.tmdb_api_key else {
+        return Ok(None);
+    };
     let kind = if is_series { "tv" } else { "movie" };
     let url = format!(
         "https://api.themoviedb.org/3/{kind}/{external_id}?api_key={api_key}\
          &append_to_response=external_ids,credits,videos,keywords,alternative_titles,\
          release_dates,content_ratings"
     );
-    let data: Value = http
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
+    let Some(data) =
+        provider_json(http.get(&url).timeout(std::time::Duration::from_secs(15))).await?
+    else {
+        return Ok(None);
+    };
 
-    let mut meta = parse_tmdb_response(&data, is_series)?;
+    let mut meta = parse_tmdb_response(&data, is_series).ok_or_else(invalid_response)?;
 
-    if is_series {
-        meta.seasons = fetch_all_seasons(http, api_key, external_id, &data).await;
+    if is_series && !(strict && meta.adult) {
+        meta.seasons = fetch_all_seasons(http, api_key, external_id, &data, strict).await?;
     }
 
-    Some(meta)
+    Ok(Some(meta))
 }
 
 fn season_numbers(show: &Value) -> Vec<i32> {
@@ -94,19 +106,20 @@ async fn fetch_all_seasons(
     api_key: &str,
     tmdb_id: &str,
     show_data: &Value,
-) -> Vec<NormalizedSeason> {
-    let fetched: Vec<Option<NormalizedSeason>> = stream::iter(season_numbers(show_data))
-        .map(|n| {
-            let http = http.clone();
-            let api_key = api_key.to_string();
-            let tmdb_id = tmdb_id.to_string();
-            async move { fetch_season(&http, &api_key, &tmdb_id, n).await }
-        })
-        .buffer_unordered(4)
-        .collect()
-        .await;
-
-    fetched.into_iter().flatten().collect()
+    strict: bool,
+) -> Result<Vec<NormalizedSeason>, JobError> {
+    let mut requests = stream::iter(season_numbers(show_data))
+        .map(|n| fetch_season(http, api_key, tmdb_id, n))
+        .buffer_unordered(4);
+    let mut seasons = Vec::new();
+    while let Some(result) = requests.next().await {
+        match result {
+            Ok(Some(season)) => seasons.push(season),
+            Err(e) if strict => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(seasons)
 }
 
 async fn fetch_season(
@@ -114,28 +127,22 @@ async fn fetch_season(
     api_key: &str,
     tmdb_id: &str,
     season_number: i32,
-) -> Option<NormalizedSeason> {
+) -> Result<Option<NormalizedSeason>, JobError> {
     let url = format!(
         "https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season_number}?api_key={api_key}"
     );
-    let data: Value = http
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .await
-        .ok()?;
+    let Some(data) =
+        provider_json(http.get(&url).timeout(std::time::Duration::from_secs(15))).await?
+    else {
+        return Ok(None);
+    };
 
     let episodes: Vec<NormalizedEpisode> = data["episodes"]
         .as_array()
         .map(|arr| arr.iter().filter_map(parse_tmdb_episode).collect())
-        .unwrap_or_default();
+        .ok_or_else(invalid_response)?;
 
-    Some(NormalizedSeason {
+    Ok(Some(NormalizedSeason {
         season_number,
         name: data["name"].as_str().map(str::to_string),
         overview: data["overview"]
@@ -147,7 +154,7 @@ async fn fetch_season(
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         episodes,
-    })
+    }))
 }
 
 fn parse_tmdb_episode(item: &Value) -> Option<NormalizedEpisode> {
@@ -533,28 +540,31 @@ pub async fn search(
     is_series: bool,
     limit: usize,
 ) -> Vec<MetadataMatch> {
+    try_search(http, ctx, title, year, is_series, limit)
+        .await
+        .unwrap_or_default()
+}
+
+pub(super) async fn try_search(
+    http: &reqwest::Client,
+    ctx: &FetchCtx<'_>,
+    title: &str,
+    year: Option<i32>,
+    is_series: bool,
+    limit: usize,
+) -> Result<Vec<MetadataMatch>, JobError> {
     let Some(api_key) = ctx.tmdb_api_key else {
-        return vec![];
+        return Ok(vec![]);
     };
     let kind = if is_series { "tv" } else { "movie" };
     let encoded = urlencoding::encode(title);
     let url =
         format!("https://api.themoviedb.org/3/search/{kind}?api_key={api_key}&query={encoded}");
 
-    let Ok(resp) = http
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-    else {
-        return vec![];
-    };
-    let Ok(data) = resp.json::<Value>().await else {
-        return vec![];
-    };
-    let Some(results) = data["results"].as_array() else {
-        return vec![];
-    };
+    let data = provider_json(http.get(&url).timeout(std::time::Duration::from_secs(10)))
+        .await?
+        .ok_or_else(invalid_response)?;
+    let results = data["results"].as_array().ok_or_else(invalid_response)?;
 
     let mut matches = Vec::new();
     for item in results {
@@ -617,7 +627,7 @@ pub async fn search(
             poster_url,
         });
     }
-    matches
+    Ok(matches)
 }
 
 pub async fn search_single(
@@ -666,27 +676,46 @@ pub async fn find_by_external(
     external_id: &str,
     is_series: bool,
 ) -> Option<NormalizedMetadata> {
-    let api_key = ctx.tmdb_api_key?;
+    try_find_by_external(http, ctx, source, external_id, is_series, false)
+        .await
+        .ok()
+        .flatten()
+}
+
+pub(super) async fn try_find_by_external(
+    http: &reqwest::Client,
+    ctx: &FetchCtx<'_>,
+    source: &str,
+    external_id: &str,
+    is_series: bool,
+    strict: bool,
+) -> Result<Option<NormalizedMetadata>, JobError> {
+    let Some(api_key) = ctx.tmdb_api_key else {
+        return Ok(None);
+    };
     let url = format!(
         "https://api.themoviedb.org/3/find/{external_id}?api_key={api_key}&external_source={source}"
     );
-    let data: Value = http
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
+    let Some(data) =
+        provider_json(http.get(&url).timeout(std::time::Duration::from_secs(10))).await?
+    else {
+        return Ok(None);
+    };
 
     let results = if is_series {
         data["tv_results"].as_array()
     } else {
         data["movie_results"].as_array()
-    }?;
-    let tmdb_id = results.first()?["id"].as_i64()?.to_string();
-    fetch_by_id(http, ctx, &tmdb_id, is_series).await
+    }
+    .ok_or_else(invalid_response)?;
+    let Some(first) = results.first() else {
+        return Ok(None);
+    };
+    let tmdb_id = first["id"]
+        .as_i64()
+        .ok_or_else(invalid_response)?
+        .to_string();
+    try_fetch_by_id(http, ctx, &tmdb_id, is_series, strict).await
 }
 
 /// Back-compat shim for callers still using flat details.

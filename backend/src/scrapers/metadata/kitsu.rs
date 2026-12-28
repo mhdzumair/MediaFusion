@@ -1,7 +1,6 @@
 //! Kitsu API metadata provider for anime.
 
 use serde_json::{Value, json};
-use tracing::warn;
 
 use crate::db::{
     MediaType, NormalizedAkaTitle, NormalizedEpisode, NormalizedMetadata, NormalizedRating,
@@ -15,6 +14,7 @@ const KITSU_BASE: &str = "https://kitsu.io/api/edge";
 pub async fn search(http: &reqwest::Client, query: &str, limit: usize) -> Vec<MetadataMatch> {
     search_import_kitsu(http, query, limit)
         .await
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|entry| {
             let id = entry["id"].as_str()?.strip_prefix("kitsu:")?.to_string();
@@ -29,33 +29,27 @@ pub async fn search(http: &reqwest::Client, query: &str, limit: usize) -> Vec<Me
         .collect()
 }
 
-pub async fn search_import_kitsu(http: &reqwest::Client, query: &str, limit: usize) -> Vec<Value> {
-    let resp = match http
-        .get(format!("{KITSU_BASE}/anime"))
-        .query(&[
-            ("filter[text]", query),
-            ("page[limit]", &limit.min(20).to_string()),
-        ])
-        .header("Accept", "application/vnd.api+json")
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
-        Ok(r) => {
-            warn!("Kitsu search HTTP {}", r.status());
-            return vec![];
-        }
-        Err(e) => {
-            warn!("Kitsu search error: {e}");
-            return vec![];
-        }
-    };
+pub async fn search_import_kitsu(
+    http: &reqwest::Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Value>, super::JobError> {
+    let resp = super::provider_json(
+        http.get(format!("{KITSU_BASE}/anime"))
+            .query(&[
+                ("filter[text]", query),
+                ("page[limit]", &limit.min(20).to_string()),
+            ])
+            .header("Accept", "application/vnd.api+json")
+            .timeout(std::time::Duration::from_secs(15)),
+    )
+    .await?
+    .ok_or_else(super::invalid_response)?;
 
     resp["data"]
         .as_array()
         .map(|items| items.iter().filter_map(kitsu_anime_to_match).collect())
-        .unwrap_or_default()
+        .ok_or_else(super::invalid_response)
 }
 
 fn kitsu_anime_to_match(item: &Value) -> Option<Value> {
@@ -83,24 +77,31 @@ fn kitsu_anime_to_match(item: &Value) -> Option<Value> {
 }
 
 pub async fn fetch_by_id(http: &reqwest::Client, kitsu_id: &str) -> Option<NormalizedMetadata> {
+    try_fetch_by_id(http, kitsu_id, false).await.ok().flatten()
+}
+
+pub(super) async fn try_fetch_by_id(
+    http: &reqwest::Client,
+    kitsu_id: &str,
+    strict: bool,
+) -> Result<Option<NormalizedMetadata>, super::JobError> {
     let url = format!("{KITSU_BASE}/anime/{kitsu_id}");
-    let resp: Value = http
-        .get(&url)
-        .query(&[("include", "categories,mappings")])
-        .header("Accept", "application/vnd.api+json")
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
+    let Some(resp) = super::provider_json(
+        http.get(&url)
+            .query(&[("include", "categories,mappings")])
+            .header("Accept", "application/vnd.api+json")
+            .timeout(std::time::Duration::from_secs(15)),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
 
     let attrs = &resp["data"]["attributes"];
     let title = attrs["canonicalTitle"]
         .as_str()
         .or_else(|| attrs["titles"]["en"].as_str())
-        .unwrap_or("Unknown")
+        .ok_or_else(super::invalid_response)?
         .to_string();
     let year: Option<i32> = attrs["startDate"]
         .as_str()
@@ -161,7 +162,7 @@ pub async fn fetch_by_id(http: &reqwest::Client, kitsu_id: &str) -> Option<Norma
         });
     }
 
-    let episodes = fetch_all_episodes(http, kitsu_id).await;
+    let episodes = fetch_all_episodes(http, kitsu_id, strict).await?;
     let seasons = if episodes.is_empty() {
         vec![NormalizedSeason {
             season_number: 1,
@@ -180,7 +181,7 @@ pub async fn fetch_by_id(http: &reqwest::Client, kitsu_id: &str) -> Option<Norma
         }]
     };
 
-    Some(NormalizedMetadata {
+    Ok(Some(NormalizedMetadata {
         media_type: MediaType::Series,
         title,
         original_title: None,
@@ -202,36 +203,39 @@ pub async fn fetch_by_id(http: &reqwest::Client, kitsu_id: &str) -> Option<Norma
         ratings,
         end_date: attrs["endDate"].as_str().map(str::to_string),
         ..Default::default()
-    })
+    }))
 }
 
-async fn fetch_all_episodes(http: &reqwest::Client, kitsu_id: &str) -> Vec<NormalizedEpisode> {
+async fn fetch_all_episodes(
+    http: &reqwest::Client,
+    kitsu_id: &str,
+    strict: bool,
+) -> Result<Vec<NormalizedEpisode>, super::JobError> {
     let mut out = Vec::new();
     let mut offset = 0;
     let limit = 20;
 
     loop {
         let url = format!("{KITSU_BASE}/anime/{kitsu_id}/episodes");
-        let resp: Value = match http
-            .get(&url)
-            .query(&[
-                ("page[offset]", &offset.to_string()),
-                ("page[limit]", &limit.to_string()),
-            ])
-            .header("Accept", "application/vnd.api+json")
-            .timeout(std::time::Duration::from_secs(15))
-            .send()
-            .await
+        let resp = match super::provider_json(
+            http.get(&url)
+                .query(&[
+                    ("page[offset]", &offset.to_string()),
+                    ("page[limit]", &limit.to_string()),
+                ])
+                .header("Accept", "application/vnd.api+json")
+                .timeout(std::time::Duration::from_secs(15)),
+        )
+        .await
         {
-            Ok(r) if r.status().is_success() => match r.json().await {
-                Ok(v) => v,
-                Err(_) => break,
-            },
+            Ok(Some(v)) => v,
+            Err(e) if strict => return Err(e),
             _ => break,
         };
 
         let items = match resp["data"].as_array() {
             Some(a) if !a.is_empty() => a,
+            None if strict => return Err(super::invalid_response()),
             _ => break,
         };
 
@@ -267,5 +271,5 @@ async fn fetch_all_episodes(http: &reqwest::Client, kitsu_id: &str) -> Vec<Norma
         }
     }
 
-    out
+    Ok(out)
 }

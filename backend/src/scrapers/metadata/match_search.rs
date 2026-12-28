@@ -142,9 +142,17 @@ async fn search_matches_by_title(
             let mut sub_opts = opts.clone();
             sub_opts.media_type = mt;
             sub_opts.limit = per_type_limit;
-            for entry in
-                search_matches_by_title_single(http, pool, title, year, &sub_opts, per_type_limit)
-                    .await
+            for entry in search_matches_by_title_single(
+                http,
+                pool,
+                title,
+                year,
+                &sub_opts,
+                per_type_limit,
+                false,
+            )
+            .await
+            .unwrap_or_default()
             {
                 if push_unique(&mut combined, &mut seen, entry) && combined.len() >= limit {
                     return combined;
@@ -157,27 +165,31 @@ async fn search_matches_by_title(
         return combined;
     }
 
-    search_matches_by_title_single(http, pool, title, year, opts, limit).await
+    search_matches_by_title_single(http, pool, title, year, opts, limit, false)
+        .await
+        .unwrap_or_default()
 }
 
-async fn search_matches_by_title_single(
+pub(super) async fn search_matches_by_title_single(
     http: &reqwest::Client,
     pool: &PgPool,
     title: &str,
     year: Option<i32>,
     opts: &MediaMatchSearchOptions<'_>,
     limit: usize,
-) -> Vec<Value> {
+    strict: bool,
+) -> Result<Vec<Value>, super::JobError> {
     let meta_type = normalize_meta_type(opts.media_type);
 
     if meta_type == "sports" {
         let mut results = Vec::new();
-        for mut entry in super::search_import_db_matches(pool, title, meta_type, year, limit).await
+        for mut entry in
+            super::search_import_db_matches(pool, title, meta_type, year, limit, strict).await?
         {
             tag_match(&mut entry, "database");
             results.push(entry);
         }
-        return results;
+        return Ok(results);
     }
 
     let mut seen = HashSet::new();
@@ -199,24 +211,30 @@ async fn search_matches_by_title_single(
             tag_match(&mut entry, "database");
             push_unique(&mut results, &mut seen, entry);
             if results.len() >= limit {
-                return results;
+                return Ok(results);
             }
         }
     }
 
     if opts.include_catalog {
-        for mut entry in super::search_import_db_matches(pool, title, meta_type, year, limit).await
-        {
+        let matches =
+            super::search_import_db_matches(pool, title, meta_type, year, limit, strict).await;
+        let matches = if strict {
+            matches?
+        } else {
+            matches.unwrap_or_default()
+        };
+        for mut entry in matches {
             tag_match(&mut entry, "database");
             push_unique(&mut results, &mut seen, entry);
             if results.len() >= limit {
-                return results;
+                return Ok(results);
             }
         }
     }
 
     if !opts.include_external || results.len() >= limit {
-        return results;
+        return Ok(results);
     }
 
     append_external_title_matches(
@@ -229,9 +247,21 @@ async fn search_matches_by_title_single(
         opts,
         &mut results,
         &mut seen,
+        strict,
     )
-    .await;
-    results
+    .await?;
+    Ok(results)
+}
+
+fn provider_matches<T>(
+    result: Result<Vec<T>, super::JobError>,
+    strict: bool,
+) -> Result<Vec<T>, super::JobError> {
+    if strict {
+        result
+    } else {
+        Ok(result.unwrap_or_default())
+    }
 }
 
 async fn append_external_title_matches(
@@ -244,7 +274,8 @@ async fn append_external_title_matches(
     opts: &MediaMatchSearchOptions<'_>,
     results: &mut Vec<Value>,
     seen: &mut HashSet<String>,
-) {
+    strict: bool,
+) -> Result<(), super::JobError> {
     let is_series = meta_type == "series";
     let media_type = if is_series { "series" } else { "movie" };
     let ctx = fetch_ctx(opts);
@@ -261,7 +292,10 @@ async fn append_external_title_matches(
     };
 
     if opts.cinemeta_fallback_enabled {
-        for m in imdb::search(http, title, year, is_series, limit).await {
+        for m in provider_matches(
+            imdb::try_search(http, title, year, is_series, limit).await,
+            strict,
+        )? {
             let imdb_id = m.external_id;
             if push_match(
                 results,
@@ -276,23 +310,31 @@ async fn append_external_title_matches(
                 }),
             ) && results.len() >= limit
             {
-                return;
+                return Ok(());
             }
         }
     }
 
     if let Some(tvdb_key) = opts.tvdb_api_key {
-        for entry in tvdb::search_import_tvdb(http, tvdb_key, title, media_type, limit).await {
+        for entry in provider_matches(
+            tvdb::search_import_tvdb(http, tvdb_key, title, media_type, limit).await,
+            strict,
+        )? {
             if push_match(results, seen, entry) && results.len() >= limit {
-                return;
+                return Ok(());
             }
         }
     }
 
     if opts.tmdb_api_key.is_some() {
-        for m in tmdb::search(http, &ctx, title, year, is_series, limit).await {
-            let entry = if let Some(meta) =
-                fetch_normalized(http, &ctx, "tmdb", &m.external_id, is_series).await
+        for m in provider_matches(
+            tmdb::try_search(http, &ctx, title, year, is_series, limit).await,
+            strict,
+        )? {
+            // DMM fetches the full guide only for the selected candidate.
+            let entry = if !strict
+                && let Some(meta) =
+                    fetch_normalized(http, &ctx, "tmdb", &m.external_id, is_series).await
             {
                 import_match_from_normalized(&meta, media_type)
             } else {
@@ -306,23 +348,28 @@ async fn append_external_title_matches(
                 })
             };
             if push_match(results, seen, entry) && results.len() >= limit {
-                return;
+                return Ok(());
             }
         }
     }
 
     if meta_type == "series" {
-        for entry in anilist::search_import_anilist(http, title, limit).await {
+        for entry in provider_matches(
+            anilist::search_import_anilist(http, title, limit).await,
+            strict,
+        )? {
             if push_match(results, seen, entry) && results.len() >= limit {
-                return;
+                return Ok(());
             }
         }
-        for entry in kitsu::search_import_kitsu(http, title, limit).await {
+        for entry in provider_matches(kitsu::search_import_kitsu(http, title, limit).await, strict)?
+        {
             if push_match(results, seen, entry) && results.len() >= limit {
-                return;
+                return Ok(());
             }
         }
     }
+    Ok(())
 }
 
 async fn search_user_accessible_db_matches(
