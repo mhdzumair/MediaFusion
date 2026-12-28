@@ -693,18 +693,9 @@ async fn upsert_acestream(
         info_hash: info_hash.map(str::to_string),
     };
 
-    let opts = media_id.map_or_else(
-        || crate::db::StoreStreamOpts {
-            media_id: MediaId(0),
-            media_type: crate::db::MediaType::Series,
-            season: None,
-            episode: None,
-            episode_end: None,
-            link_source: crate::db::LinkSource::PttParser,
-            is_primary: true,
-            is_verified: false,
-        },
-        |mid| crate::db::StoreStreamOpts::scraper(mid, crate::db::MediaType::Series),
+    let opts = crate::db::StoreStreamOpts::scraper(
+        media_id.unwrap_or(MediaId(0)),
+        crate::db::MediaType::Series,
     );
 
     let result = crate::db::store_acestream_stream(pool, &normalized, &opts).await?;

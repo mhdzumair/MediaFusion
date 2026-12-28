@@ -309,18 +309,9 @@ async fn process_torrent(
 
     let media_type =
         crate::db::MediaType::from_wire(effective_meta_type).unwrap_or(crate::db::MediaType::Movie);
-    let opts = media_id.map_or_else(
-        || crate::db::StoreStreamOpts {
-            media_id: crate::db::MediaId(0),
-            media_type,
-            season: None,
-            episode: None,
-            episode_end: None,
-            link_source: crate::db::LinkSource::User,
-            is_primary: true,
-            is_verified: false,
-        },
-        |mid| crate::db::StoreStreamOpts::user_import(crate::db::MediaId(mid), media_type),
+    let opts = crate::db::StoreStreamOpts::user_import(
+        crate::db::MediaId(media_id.unwrap_or(0)),
+        media_type,
     );
 
     let result = crate::db::store_torrent_stream(&state.pool, &normalized, &opts)
@@ -489,18 +480,9 @@ async fn process_nzb(
 
     let media_type =
         crate::db::MediaType::from_wire(meta_type).unwrap_or(crate::db::MediaType::Movie);
-    let opts = media_id.map_or_else(
-        || crate::db::StoreStreamOpts {
-            media_id: crate::db::MediaId(0),
-            media_type,
-            season: None,
-            episode: None,
-            episode_end: None,
-            link_source: crate::db::LinkSource::User,
-            is_primary: true,
-            is_verified: false,
-        },
-        |mid| crate::db::StoreStreamOpts::user_import(crate::db::MediaId(mid), media_type),
+    let opts = crate::db::StoreStreamOpts::user_import(
+        crate::db::MediaId(media_id.unwrap_or(0)),
+        media_type,
     );
 
     let result = crate::db::store_usenet_stream(&state.pool, &normalized, &opts)
@@ -620,18 +602,9 @@ async fn process_http(
 
     let media_type =
         crate::db::MediaType::from_wire(meta_type).unwrap_or(crate::db::MediaType::Movie);
-    let opts = media_id.map_or_else(
-        || crate::db::StoreStreamOpts {
-            media_id: crate::db::MediaId(0),
-            media_type,
-            season: None,
-            episode: None,
-            episode_end: None,
-            link_source: crate::db::LinkSource::User,
-            is_primary: true,
-            is_verified: false,
-        },
-        |mid| crate::db::StoreStreamOpts::user_import(crate::db::MediaId(mid), media_type),
+    let opts = crate::db::StoreStreamOpts::user_import(
+        crate::db::MediaId(media_id.unwrap_or(0)),
+        media_type,
     );
 
     let result = crate::db::store_http_stream(&state.pool, &normalized, &opts)
@@ -732,18 +705,9 @@ async fn process_youtube(
 
     let media_type =
         crate::db::MediaType::from_wire(meta_type).unwrap_or(crate::db::MediaType::Movie);
-    let opts = media_id.map_or_else(
-        || crate::db::StoreStreamOpts {
-            media_id: crate::db::MediaId(0),
-            media_type,
-            season: None,
-            episode: None,
-            episode_end: None,
-            link_source: crate::db::LinkSource::User,
-            is_primary: true,
-            is_verified: false,
-        },
-        |mid| crate::db::StoreStreamOpts::user_import(crate::db::MediaId(mid), media_type),
+    let opts = crate::db::StoreStreamOpts::user_import(
+        crate::db::MediaId(media_id.unwrap_or(0)),
+        media_type,
     );
 
     let result = crate::db::store_youtube_stream(&state.pool, &normalized, &opts)
@@ -830,18 +794,9 @@ async fn process_acestream(
 
     let media_type =
         crate::db::MediaType::from_wire(meta_type).unwrap_or(crate::db::MediaType::Series);
-    let opts = media_id.map_or_else(
-        || crate::db::StoreStreamOpts {
-            media_id: crate::db::MediaId(0),
-            media_type,
-            season: None,
-            episode: None,
-            episode_end: None,
-            link_source: crate::db::LinkSource::User,
-            is_primary: true,
-            is_verified: false,
-        },
-        |mid| crate::db::StoreStreamOpts::user_import(crate::db::MediaId(mid), media_type),
+    let opts = crate::db::StoreStreamOpts::user_import(
+        crate::db::MediaId(media_id.unwrap_or(0)),
+        media_type,
     );
 
     let result = crate::db::store_acestream_stream(&state.pool, &normalized, &opts)

@@ -416,18 +416,9 @@ pub async fn import_acestream(
     let meta_type = body.meta_type.as_deref().unwrap_or("tv");
     let media_type =
         crate::db::MediaType::from_wire(meta_type).unwrap_or(crate::db::MediaType::Series);
-    let opts = media_id.map_or_else(
-        || crate::db::StoreStreamOpts {
-            media_id: crate::db::MediaId(0),
-            media_type,
-            season: None,
-            episode: None,
-            episode_end: None,
-            link_source: crate::db::LinkSource::User,
-            is_primary: true,
-            is_verified: false,
-        },
-        |mid| crate::db::StoreStreamOpts::user_import(crate::db::MediaId(mid as i32), media_type),
+    let opts = crate::db::StoreStreamOpts::user_import(
+        crate::db::MediaId(media_id.unwrap_or(0) as i32),
+        media_type,
     );
 
     let stream_id: i64 =
