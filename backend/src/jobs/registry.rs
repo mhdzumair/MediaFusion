@@ -22,6 +22,7 @@ use super::{
         pending_moderation_reminder::PendingModerationReminder,
         poster_nsfw_scan::PosterNsfwScan,
         prowlarr_feed::ProwlarrFeedScraper,
+        restore_ambiguous_imdb::RestoreAmbiguousImdbLinks,
         rss_feed::RssFeedScraper,
         spiders::{
             arab_torrents::ArabTorrentsCrawl,
@@ -115,6 +116,7 @@ impl JobRegistry {
         self.register(Arc::new(PosterNsfwScan));
         self.register(Arc::new(DiscoverPrewarm));
         self.register(Arc::new(ImdbDatasetImport));
+        self.register(Arc::new(RestoreAmbiguousImdbLinks));
         self.register(Arc::new(Cleanup));
         self.register(Arc::new(IntegrationSyncs));
         self.register(Arc::new(PendingModerationReminder));
