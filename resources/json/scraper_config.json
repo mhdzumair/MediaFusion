@@ -537,13 +537,12 @@
 	]
   },
   "movierulz": {
-	"homepage": "https://www.5movierulz.day",
+	"homepage": "https://www.5movierulz.equipment",
 	"categories": [
-	  "https://www.5movierulz.day/",
-	  "https://www.5movierulz.day/bollywood-movie-free/",
-	  "https://www.5movierulz.day/telugu-movie/",
-	  "https://www.5movierulz.day/tamil-movie-free/",
-	  "https://www.5movierulz.day/malayalam-movie-online/"
+	  "https://www.5movierulz.equipment/category/telugu-featured/",
+	  "https://www.5movierulz.equipment/category/tamil-featured/",
+	  "https://www.5movierulz.equipment/category/malayalam-featured/",
+	  "https://www.5movierulz.equipment/category/bollywood-featured/"
 	]
   }
 }
