@@ -65,8 +65,8 @@ pub use metadata_model::{
 };
 pub use metadata_store::{
     find_existing_media, link_genre, link_to_catalogs, replace_catalogs_for_media,
-    set_external_id_for_media, store_external_id, store_media, upsert_primary_image,
-    upsert_series_episode,
+    set_external_id_for_media, store_external_id, store_media, try_link_to_catalogs,
+    upsert_primary_image, upsert_series_episode,
 };
 pub use metadata_suggestion_apply::{
     expand_parental_certificate_selection, replace_aka_titles_for_media, replace_cast_for_media,

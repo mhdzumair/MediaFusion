@@ -407,6 +407,10 @@ pub async fn link_to_catalogs(pool: &PgPool, media_id: i32, catalog_ids: &[&str]
     crate::db::link_to_catalogs(pool, media_id, catalog_ids).await;
 }
 
+pub async fn try_link_to_catalogs(pool: &PgPool, media_id: i32, catalog_ids: &[&str]) -> bool {
+    crate::db::try_link_to_catalogs(pool, media_id, catalog_ids).await
+}
+
 pub async fn link_genre(
     pool: &PgPool,
     media_id: i32,

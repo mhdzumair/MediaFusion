@@ -172,10 +172,9 @@ fn collect_forum_targets(catalogs: &serde_json::Value) -> Vec<ForumTarget> {
 fn dedupe_and_order_targets(targets: Vec<ForumTarget>) -> Vec<ForumTarget> {
     let mut merged: Vec<ForumTarget> = Vec::new();
     for t in targets {
-        if let Some(existing) = merged
-            .iter_mut()
-            .find(|m| m.forum_id == t.forum_id && m.video_type == t.video_type)
-        {
+        if let Some(existing) = merged.iter_mut().find(|m| {
+            forum_number(&m.forum_id) == forum_number(&t.forum_id) && m.video_type == t.video_type
+        }) {
             if existing.language != t.language && !existing.shared_languages.contains(&t.language) {
                 existing.shared_languages.push(t.language);
             }
@@ -194,16 +193,51 @@ fn dedupe_and_order_targets(targets: Vec<ForumTarget>) -> Vec<ForumTarget> {
     merged
 }
 
+/// Canonical forum identity: the numeric id before any slug, so `92` and
+/// `92-share` are the same forum.
+fn forum_number(forum_id: &str) -> &str {
+    let end = forum_id
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(forum_id.len());
+    if end == 0 { forum_id } else { &forum_id[..end] }
+}
+
+/// Forum-title abbreviations for each language (`[Tam + Tel + Hin]`).
+fn language_aliases(language: &str) -> &'static [&'static str] {
+    match language {
+        "tamil" => &["tamil", "tam"],
+        "telugu" => &["telugu", "tel"],
+        "malayalam" => &["malayalam", "mal"],
+        "kannada" => &["kannada", "kan"],
+        "hindi" => &["hindi", "hin"],
+        "english" => &["english", "eng"],
+        "bengali" => &["bengali", "ben"],
+        "marathi" => &["marathi", "mar"],
+        "punjabi" => &["punjabi", "pun"],
+        _ => &[],
+    }
+}
+
+/// True when a whole alphabetic title token is the language or its abbreviation.
+fn title_mentions_language(title: &str, language: &str) -> bool {
+    let lang = language.to_ascii_lowercase();
+    let aliases = language_aliases(&lang);
+    title
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_ascii_lowercase())
+        .any(|tok| tok == lang || aliases.contains(&tok.as_str()))
+}
+
 /// Languages whose catalogs a topic should be linked to. Shared forums link
 /// only languages named in the title (TamilMV titles list audio languages).
 fn target_languages<'a>(target: &'a ForumTarget, title: &str) -> Vec<&'a str> {
     if target.shared_languages.is_empty() {
         return vec![target.language.as_str()];
     }
-    let lower = title.to_lowercase();
     std::iter::once(&target.language)
         .chain(target.shared_languages.iter())
-        .filter(|l| lower.contains(&l.to_lowercase()))
+        .filter(|l| title_mentions_language(title, l))
         .map(String::as_str)
         .collect()
 }
@@ -489,10 +523,13 @@ async fn scrape_tamil_forum(
                 )
                 .await;
 
+                // Catalog links are idempotent; a failed link keeps the topic retryable.
+                let mut links_ok = true;
                 let (media_id, imdb_id) = match media_entry {
                     Some(m) => {
                         if !catalog_ids.is_empty() {
-                            media_resolve::link_to_catalogs(pool, m.id, &catalog_ids).await;
+                            links_ok =
+                                media_resolve::try_link_to_catalogs(pool, m.id, &catalog_ids).await;
                         }
                         (m.id, None::<String>)
                     }
@@ -512,7 +549,7 @@ async fn scrape_tamil_forum(
                 // Each torrent link for this topic becomes one ScrapedStream.
                 // The topic is marked seen only if every link was downloaded,
                 // parsed and persisted; otherwise it stays retryable.
-                let mut topic_complete = true;
+                let mut topic_complete = links_ok;
                 for torrent_url in &torrent_links {
                     rate_limit::wait(&rate_limit::domain_key(homepage), 1).await;
                     let torrent_bytes = retry::with_retry(spider_name, || {
@@ -1107,6 +1144,34 @@ mod tests {
             topic_seen_key("tamilmv", &hdrip.video_type, url),
             topic_seen_key("tamilmv", &series.video_type, url)
         );
+    }
+
+    #[test]
+    fn abbreviated_title_languages_match_whole_tokens() {
+        let target = ForumTarget {
+            forum_id: "92-share".into(),
+            language: "tamil".into(),
+            video_type: "hdrip".into(),
+            shared_languages: vec!["telugu".into(), "english".into(), "kannada".into()],
+        };
+        assert_eq!(
+            target_languages(&target, "Kantara (2025) [Tam + Tel + Mal + Kan] 1080p"),
+            vec!["tamil", "telugu", "kannada"]
+        );
+        assert_eq!(
+            target_languages(&target, "Avatar (2022) [ENG] 1080p"),
+            vec!["english"]
+        );
+        // No substring matches: "Hotel" is not Telugu, "Kantara" is not Kannada.
+        assert!(target_languages(&target, "Hotel Kantara 2024 1080p").is_empty());
+    }
+
+    #[test]
+    fn numeric_and_slug_forum_ids_merge() {
+        let catalogs = json!({ "tamil": { "hdrip": 92 }, "telugu": { "hdrip": "92-share" } });
+        let t = collect_forum_targets(&catalogs);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].shared_languages.len(), 1);
     }
 
     #[test]
