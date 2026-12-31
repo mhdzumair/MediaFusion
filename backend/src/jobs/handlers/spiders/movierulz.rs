@@ -151,6 +151,11 @@ fn rebase_onto(url: &str, base: &str) -> String {
     }
 }
 
+/// Evidence that a page is a real MovieRulz homepage, not a parking page.
+fn looks_like_movierulz(html: &str, base: &str) -> bool {
+    !discover_categories(html, base).is_empty() || !extract_movie_links(html, base).is_empty()
+}
+
 /// Language category hubs linked from the homepage menu, e.g.
 /// `/category/telugu-featured` and `/category/telugu-movies-2026`. Year hubs
 /// go back to 2015; only the two newest years are kept so each run stays
@@ -173,14 +178,29 @@ fn discover_categories(html: &str, base: &str) -> Vec<String> {
             None => featured.push(slug),
         }
     }
-    let newest = by_year.iter().map(|(y, _)| *y).max().unwrap_or(0);
+    // Two newest *available* years per language (2026 + 2024 when 2025 is
+    // missing), so one language's newer hub never hides another's.
+    let lang_of = |slug: &str| slug.split('-').next().unwrap_or("").to_string();
+    let mut years_by_lang: std::collections::HashMap<String, Vec<i32>> = Default::default();
+    for (y, s) in &by_year {
+        years_by_lang.entry(lang_of(s)).or_default().push(*y);
+    }
+    for ys in years_by_lang.values_mut() {
+        ys.sort_unstable_by(|a, b| b.cmp(a));
+        ys.dedup();
+        ys.truncate(2);
+    }
 
     let mut out: Vec<String> = featured
         .into_iter()
         .chain(
             by_year
                 .into_iter()
-                .filter(|(y, _)| *y >= newest - 1)
+                .filter(|(y, s)| {
+                    years_by_lang
+                        .get(&lang_of(s))
+                        .is_some_and(|ys| ys.contains(y))
+                })
                 .map(|(_, s)| s),
         )
         .map(|slug| format!("{}/category/{slug}/", base.trim_end_matches('/')))
@@ -317,7 +337,14 @@ async fn scrape_movierulz(args: &serde_json::Value, ctx: &JobCtx) -> Result<(), 
             info!("{SOURCE}: homepage {candidate} unreachable");
             continue;
         };
-        live_origin = Some(origin_of(&r.final_url).unwrap_or(candidate));
+        // A parked or hijacked domain can still answer 200: require the
+        // MovieRulz menu or movie links before trusting this origin.
+        let base = origin_of(&r.final_url).unwrap_or_else(|| candidate.clone());
+        if !looks_like_movierulz(&r.html, &base) {
+            info!("{SOURCE}: {candidate} answered but is not a MovieRulz homepage");
+            continue;
+        }
+        live_origin = Some(base);
         home = Some(r);
         break;
     }
@@ -593,6 +620,40 @@ mod tests {
             none.is_empty(),
             "no configured categories means discovery only"
         );
+    }
+
+    #[test]
+    fn year_hubs_are_two_newest_available_per_language() {
+        let html = r#"<a href="/category/telugu-movies-2026/"></a>
+            <a href="/category/telugu-movies-2024/"></a>
+            <a href="/category/telugu-movies-2019/"></a>
+            <a href="/category/tamil-movies-2023/"></a>
+            <a href="/category/tamil-movies-2022/"></a>"#;
+        let got = discover_categories(html, "https://x");
+        for want in [
+            "telugu-movies-2026",
+            "telugu-movies-2024",
+            "tamil-movies-2023",
+            "tamil-movies-2022",
+        ] {
+            assert!(
+                got.iter().any(|u| u.contains(want)),
+                "missing {want}: {got:?}"
+            );
+        }
+        assert!(!got.iter().any(|u| u.contains("2019")));
+    }
+
+    #[test]
+    fn parking_page_is_not_a_homepage() {
+        assert!(!looks_like_movierulz(
+            "<html><body>This domain is for sale</body></html>",
+            "https://x"
+        ));
+        assert!(looks_like_movierulz(
+            r#"<a href="/category/telugu-featured/">Telugu</a>"#,
+            "https://x"
+        ));
     }
 
     #[test]
