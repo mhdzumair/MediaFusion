@@ -1,10 +1,15 @@
-/// Scraper for 5movierulz.day — Indian cinema magnet listings (WordPress catalog site).
+/// Scraper for 5movierulz — Indian cinema magnet listings (WordPress catalog site).
 ///
-/// Site structure:
-///   - Homepage widget lists recent movie pages
-///   - Language hub pages (e.g. `tamil-movie-free`, `bollywood-movie-free`) list
-///     movie permalinks with `/page/N/` pagination
-///   - Movie pages embed multiple `magnet:` links and an `h2.entry-title`
+/// The domain rotates every few months (.day → .kitchen → .equipment as of
+/// 2026-12) and the old one 301-redirects to the new. The crawl fetches the
+/// configured homepage first and uses the post-redirect domain for everything.
+///
+/// Site structure (2026-12):
+///   - Homepage lists recent movie pages and a menu of category hubs:
+///     `/category/<lang>-featured` and `/category/<lang>-movies-<year>`
+///   - Category hubs paginate as `/page/N/`
+///   - Movie pages are `/<title>-<year>-<quality>-<lang>-<id>.html` and embed
+///     `magnet:` links plus an `h2.entry-title`
 use async_trait::async_trait;
 use regex::Regex;
 use scraper::{Html, Selector};
@@ -31,8 +36,9 @@ const SOURCE: &str = "MovieRulz";
 const CATALOG: &str = "movierulz";
 
 fn load_movierulz_config(root: &serde_json::Value) -> (String, Vec<String>) {
-    let default_homepage = "https://www.5movierulz.day".to_string();
-    let default_categories = default_category_urls(&default_homepage);
+    // Any recent domain works: old ones 301 to the live one, which the crawl
+    // follows at runtime (see `origin_of`).
+    let default_homepage = "https://www.5movierulz.equipment".to_string();
 
     if let Some(cfg) = root.get("movierulz") {
         let homepage = cfg
@@ -50,27 +56,89 @@ fn load_movierulz_config(root: &serde_json::Value) -> (String, Vec<String>) {
                     .collect::<Vec<_>>()
             })
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| default_category_urls(&homepage));
+            // Configured categories are now EXTRA seeds (rebased onto the live
+            // domain at crawl time); they no longer replace discovery.
+            .unwrap_or_default();
         return (homepage, categories);
     }
 
-    (default_homepage, default_categories)
+    (default_homepage, Vec::new())
 }
 
+/// Fallback seeds, used only when the homepage menu can't be read. The
+/// year-less `*-featured` hubs are stable across years; the old
+/// `/telugu-movie/`-style hubs 404 on the current site.
 fn default_category_urls(homepage: &str) -> Vec<String> {
     let base = homepage.trim_end_matches('/');
-    [
-        format!("{base}/"),
-        format!("{base}/bollywood-movie-free/"),
-        format!("{base}/telugu-movie/"),
-        format!("{base}/tamil-movie-free/"),
-        format!("{base}/malayalam-movie-online/"),
-    ]
-    .to_vec()
+    ["telugu", "tamil", "malayalam", "kannada", "bollywood", "hollywood"]
+        .iter()
+        .map(|lang| format!("{base}/category/{lang}-featured/"))
+        .collect()
 }
 
 fn is_homepage_seed(seed: &str, homepage: &str) -> bool {
     seed.trim_end_matches('/') == homepage.trim_end_matches('/')
+}
+
+/// `scheme://host` of a URL, without path. MovieRulz rotates domains every few
+/// months (.day → .kitchen → .equipment) and 301-redirects the old one, so the
+/// homepage fetch's final URL tells us the domain that is live right now.
+fn origin_of(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")? + 3;
+    let host_end = url[scheme_end..]
+        .find('/')
+        .map_or(url.len(), |i| scheme_end + i);
+    let origin = &url[..host_end];
+    (host_end > scheme_end).then(|| origin.to_string())
+}
+
+/// Move a configured URL onto the live domain, keeping its path. Configured
+/// category URLs go stale when the site rotates domains; without this they
+/// keep pointing at a dead host and the crawl silently finds nothing.
+fn rebase_onto(url: &str, base: &str) -> String {
+    match origin_of(url) {
+        Some(o) => format!("{}{}", base.trim_end_matches('/'), &url[o.len()..]),
+        None => url.to_string(),
+    }
+}
+
+/// Language category hubs linked from the homepage menu, e.g.
+/// `/category/telugu-featured` and `/category/telugu-movies-2026`. Year hubs
+/// go back to 2015; only the two newest years are kept so each run stays
+/// focused on new releases rather than re-walking the archive.
+fn discover_categories(html: &str, base: &str) -> Vec<String> {
+    static CAT_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = CAT_RE.get_or_init(|| {
+        Regex::new(
+            r#"href="(?:https?://[^/"]+)?/category/((?:telugu|tamil|malayalam|kannada|bollywood|hindi|hollywood)-(?:featured|movies-(\d{4})))/?""#,
+        )
+        .expect("category regex")
+    });
+
+    let mut featured = Vec::new();
+    let mut by_year: Vec<(i32, String)> = Vec::new();
+    for caps in re.captures_iter(html) {
+        let slug = caps[1].to_string();
+        match caps.get(2).and_then(|y| y.as_str().parse::<i32>().ok()) {
+            Some(year) => by_year.push((year, slug)),
+            None => featured.push(slug),
+        }
+    }
+    let newest = by_year.iter().map(|(y, _)| *y).max().unwrap_or(0);
+
+    let mut out: Vec<String> = featured
+        .into_iter()
+        .chain(
+            by_year
+                .into_iter()
+                .filter(|(y, _)| *y >= newest - 1)
+                .map(|(_, s)| s),
+        )
+        .map(|slug| format!("{}/category/{slug}/", base.trim_end_matches('/')))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn resolve_url(base: &str, href: &str) -> String {
@@ -82,9 +150,18 @@ fn resolve_url(base: &str, href: &str) -> String {
 }
 
 fn is_movie_page_url(url: &str) -> bool {
-    url.contains("watch-online-free")
-        || url.contains("watch-online")
-        || (url.contains("-movie-") && url.ends_with('/'))
+    if url.contains("watch-online-free") || url.contains("watch-online") {
+        return true;
+    }
+    if url.contains("-movie-") && url.ends_with('/') {
+        return true;
+    }
+    // Current permalink shape: /alias-rukmini-2026-hdrip-telugu-7989.html
+    // (title, release year, quality, language, post id).
+    static HTML_PAGE_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    HTML_PAGE_RE
+        .get_or_init(|| Regex::new(r"-(?:19|20)\d{2}-[a-z0-9-]*\.html$").expect("page regex"))
+        .is_match(url)
 }
 
 fn extract_movie_links(html: &str, base_url: &str) -> Vec<String> {
@@ -129,12 +206,12 @@ fn parse_media_title(raw: &str) -> (String, Option<i32>) {
     (title, parsed.year)
 }
 
-async fn fetch_html(
+async fn fetch_page(
     label: &str,
     url: &str,
     client: &reqwest::Client,
     trawl_url: &Option<String>,
-) -> Option<String> {
+) -> Option<crate::scrapers::fetcher::FetchResult> {
     retry::with_retry(label, || {
         let url = url.to_string();
         let client = client.clone();
@@ -143,11 +220,10 @@ async fn fetch_html(
             if let Some(bp_url) = &bp
                 && let Some(r) = fetch_trawl(&client, bp_url, &url).await
             {
-                return Ok(r.html);
+                return Ok(r);
             }
             fetch_plain(&client, &url)
                 .await
-                .map(|r| r.html)
                 .ok_or_else(|| format!("fetch failed: {url}"))
         }
     })
@@ -155,32 +231,69 @@ async fn fetch_html(
     .ok()
 }
 
+async fn fetch_html(
+    label: &str,
+    url: &str,
+    client: &reqwest::Client,
+    trawl_url: &Option<String>,
+) -> Option<String> {
+    fetch_page(label, url, client, trawl_url).await.map(|r| r.html)
+}
+
 async fn scrape_movierulz(args: &serde_json::Value, ctx: &JobCtx) -> Result<(), JobError> {
     let (pages, start_page) = parse_listing_page_args(args);
     let root = crate::scrapers::scraper_config::load(&ctx.state).await;
-    let (homepage, seed_urls) = load_movierulz_config(&root);
+    let (configured_homepage, configured_seeds) = load_movierulz_config(&root);
     let client = &ctx.state.http;
     let pool = &ctx.state.pool;
     let trawl_url = ctx.state.config.trawl_url.clone();
     let tmdb_api_key = ctx.state.config.tmdb_api_key.as_deref();
     let cinemeta_fallback = ctx.state.config.imdb_cinemeta_fallback_enabled;
 
-    let rate_key = rate_limit::domain_key(&homepage);
     let mut movie_urls: HashSet<String> = HashSet::new();
+
+    // Fetch the homepage first: its final URL (after redirects) is the live
+    // domain, and its menu lists the current category hubs.
+    rate_limit::wait(&rate_limit::domain_key(&configured_homepage), 1).await;
+    let home = fetch_page(SOURCE, &format!("{configured_homepage}/"), client, &trawl_url).await;
+    let homepage = home
+        .as_ref()
+        .and_then(|r| origin_of(&r.final_url))
+        .unwrap_or_else(|| configured_homepage.clone());
+    if homepage != configured_homepage {
+        info!("{SOURCE}: {configured_homepage} redirects to {homepage}; using the live domain");
+    }
+    let rate_key = rate_limit::domain_key(&homepage);
+
+    let discovered = home
+        .as_ref()
+        .map(|r| discover_categories(&r.html, &homepage))
+        .unwrap_or_default();
+    if let Some(r) = &home {
+        for url in extract_movie_links(&r.html, &homepage) {
+            movie_urls.insert(url);
+        }
+    }
+
+    // Seeds: discovered hubs, else the built-in defaults, plus any configured
+    // ones moved onto the live domain. De-duplicated, order kept.
+    let mut seen = HashSet::new();
+    let base_seeds = if discovered.is_empty() {
+        default_category_urls(&homepage)
+    } else {
+        discovered
+    };
+    let seed_urls: Vec<String> = base_seeds
+        .into_iter()
+        .chain(configured_seeds.iter().map(|s| rebase_onto(s, &homepage)))
+        .filter(|s| !is_homepage_seed(s, &homepage))
+        .filter(|s| seen.insert(s.trim_end_matches('/').to_string()))
+        .collect();
+    info!("{SOURCE}: crawling {} category hubs on {homepage}", seed_urls.len());
 
     for seed in seed_urls {
         if ctx.is_cancelled() {
             return Err(JobError::Cancelled);
-        }
-
-        if is_homepage_seed(&seed, &homepage) {
-            rate_limit::wait(&rate_key, 1).await;
-            if let Some(html) = fetch_html(SOURCE, &seed, client, &trawl_url).await {
-                for url in extract_movie_links(&html, &homepage) {
-                    movie_urls.insert(url);
-                }
-            }
-            continue;
         }
 
         for page in start_page..start_page.saturating_add(pages) {
@@ -319,21 +432,88 @@ mod tests {
     }
 
     #[test]
-    fn default_categories_use_language_hubs() {
-        let urls = default_category_urls("https://www.5movierulz.day");
-        assert!(urls.iter().any(|u| u.contains("tamil-movie-free")));
-        assert!(urls.iter().any(|u| u.contains("bollywood-movie-free")));
-        assert!(!urls.iter().any(|u| u.contains("/category/")));
+    fn default_categories_are_featured_hubs() {
+        let urls = default_category_urls("https://www.5movierulz.equipment");
+        assert!(urls.contains(&"https://www.5movierulz.equipment/category/telugu-featured/".to_string()));
+        assert!(urls.iter().all(|u| u.ends_with("-featured/")));
+        // The old language hubs 404 on the current site.
+        assert!(!urls.iter().any(|u| u.contains("telugu-movie/")));
     }
 
     #[test]
     fn movie_page_url_detection() {
+        // Legacy permalink shape.
         assert!(is_movie_page_url(
             "https://www.5movierulz.day/peter-2026-hdrip-original-tamil-malayalam-movie-watch-online-free/"
         ));
+        // Current permalink shape.
+        assert!(is_movie_page_url(
+            "https://www.5movierulz.equipment/alias-rukmini-2026-hdrip-telugu-7989.html"
+        ));
+        assert!(is_movie_page_url(
+            "https://www.5movierulz.equipment/sholay-1975-bdrip-hindi-1234.html"
+        ));
+        // Not movie pages.
         assert!(!is_movie_page_url(
             "https://www.5movierulz.day/category/telugu-movies-2025/"
         ));
+        assert!(!is_movie_page_url("https://www.5movierulz.equipment/about.html"));
+    }
+
+    #[test]
+    fn origin_and_rebase_follow_domain_rotation() {
+        assert_eq!(
+            origin_of("https://www.5movierulz.equipment/x/y").as_deref(),
+            Some("https://www.5movierulz.equipment")
+        );
+        assert_eq!(
+            origin_of("https://www.5movierulz.equipment").as_deref(),
+            Some("https://www.5movierulz.equipment")
+        );
+        assert_eq!(origin_of("not a url"), None);
+        assert_eq!(
+            rebase_onto(
+                "https://www.5movierulz.day/category/telugu-featured/",
+                "https://www.5movierulz.equipment"
+            ),
+            "https://www.5movierulz.equipment/category/telugu-featured/"
+        );
+    }
+
+    #[test]
+    fn discovers_featured_and_two_newest_years() {
+        let html = r#"
+            <a href="https://www.5movierulz.equipment/category/telugu-featured">T</a>
+            <a href="/category/tamil-featured/">T</a>
+            <a href="https://www.5movierulz.equipment/category/telugu-movies-2026">2026</a>
+            <a href="https://www.5movierulz.equipment/category/telugu-movies-2025">2025</a>
+            <a href="https://www.5movierulz.equipment/category/telugu-movies-2015">2015</a>
+            <a href="https://www.5movierulz.equipment/category/adult-movies-2026">x</a>
+            <a href="https://www.5movierulz.equipment/alias-rukmini-2026-hdrip-telugu-7989.html">m</a>
+        "#;
+        let cats = discover_categories(html, "https://www.5movierulz.equipment");
+        let base = "https://www.5movierulz.equipment/category";
+        assert!(cats.contains(&format!("{base}/telugu-featured/")));
+        assert!(cats.contains(&format!("{base}/tamil-featured/")));
+        assert!(cats.contains(&format!("{base}/telugu-movies-2026/")));
+        assert!(cats.contains(&format!("{base}/telugu-movies-2025/")));
+        assert!(!cats.iter().any(|c| c.contains("2015")), "old years skipped");
+        assert!(!cats.iter().any(|c| c.contains("adult")), "only listed languages");
+        assert_eq!(cats.len(), 4);
+    }
+
+    #[test]
+    fn configured_categories_are_extra_seeds() {
+        let cfg = serde_json::json!({"movierulz": {
+            "homepage": "https://www.5movierulz.kitchen/",
+            "categories": ["https://www.5movierulz.day/telugu-movie/"]
+        }});
+        let (home, extra) = load_movierulz_config(&cfg);
+        assert_eq!(home, "https://www.5movierulz.kitchen");
+        assert_eq!(extra, vec!["https://www.5movierulz.day/telugu-movie/".to_string()]);
+
+        let (_, none) = load_movierulz_config(&serde_json::json!({"movierulz": {}}));
+        assert!(none.is_empty(), "no configured categories means discovery only");
     }
 
     #[test]
