@@ -655,11 +655,18 @@ async fn insert_genre_link(
 }
 
 pub async fn link_to_catalogs(pool: &PgPool, media_id: i32, catalog_ids: &[&str]) {
+    try_link_to_catalogs(pool, media_id, catalog_ids).await;
+}
+
+/// Like [`link_to_catalogs`], but reports whether every link is in place.
+/// An empty list and an already-existing link both count as success.
+pub async fn try_link_to_catalogs(pool: &PgPool, media_id: i32, catalog_ids: &[&str]) -> bool {
+    let mut ok = true;
     for catalog_name in catalog_ids {
         if catalog_name.is_empty() {
             continue;
         }
-        let _ = sqlx::query(
+        let created = sqlx::query(
             "INSERT INTO catalog (name, display_name, is_system, display_order) \
              VALUES ($1, $1, true, 0) ON CONFLICT (name) DO NOTHING",
         )
@@ -667,7 +674,7 @@ pub async fn link_to_catalogs(pool: &PgPool, media_id: i32, catalog_ids: &[&str]
         .execute(pool)
         .await;
 
-        let _ = sqlx::query(
+        let linked = sqlx::query(
             "INSERT INTO media_catalog_link (media_id, catalog_id) \
              SELECT $1, c.id FROM catalog c WHERE c.name = $2 \
              ON CONFLICT DO NOTHING",
@@ -676,7 +683,9 @@ pub async fn link_to_catalogs(pool: &PgPool, media_id: i32, catalog_ids: &[&str]
         .bind(catalog_name)
         .execute(pool)
         .await;
+        ok &= created.is_ok() && linked.is_ok();
     }
+    ok
 }
 
 /// Replace all catalog links for a media row with the given catalog names.

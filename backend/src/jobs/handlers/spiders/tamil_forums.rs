@@ -7,6 +7,7 @@
 /// Since both spiders share identical structure (only the homepage differs), a
 /// single shared helper `scrape_tamil_forum` does the actual work.
 use async_trait::async_trait;
+use fred::prelude::*;
 use scraper::{Html, Selector};
 use tracing::{debug, info, warn};
 
@@ -44,6 +45,10 @@ struct ForumTarget {
     forum_id: String,
     language: String,
     video_type: String,
+    /// Other languages that list the same forum (e.g. TamilMV's shared
+    /// "post-share-here" forum). When non-empty, catalogs are linked only for
+    /// languages named in the topic title.
+    shared_languages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +132,7 @@ fn collect_forum_targets(catalogs: &serde_json::Value) -> Vec<ForumTarget> {
                         forum_id: s.clone(),
                         language: language.clone(),
                         video_type: video_type.clone(),
+                        shared_languages: vec![],
                     });
                 }
                 serde_json::Value::Array(arr) => {
@@ -136,6 +142,7 @@ fn collect_forum_targets(catalogs: &serde_json::Value) -> Vec<ForumTarget> {
                                 forum_id: s.to_string(),
                                 language: language.clone(),
                                 video_type: video_type.clone(),
+                                shared_languages: vec![],
                             });
                         }
                     }
@@ -145,13 +152,113 @@ fn collect_forum_targets(catalogs: &serde_json::Value) -> Vec<ForumTarget> {
                         forum_id: n.to_string(),
                         language: language.clone(),
                         video_type: video_type.clone(),
+                        shared_languages: vec![],
                     });
                 }
                 _ => {}
             }
         }
     }
-    targets
+    dedupe_and_order_targets(targets)
+}
+
+/// Crawl each (forum, video type) pair once and fresh-release forums first.
+///
+/// A forum listed under several languages for the same video type is merged
+/// into one target that remembers all of them; the same forum under a
+/// different video type stays a separate target so its media type and
+/// catalogs are kept. Order: CAM/PreDVD (`tcrip`) first, then HD rips,
+/// series, dubbed, anything else — so new releases are picked up early in a pass.
+fn dedupe_and_order_targets(targets: Vec<ForumTarget>) -> Vec<ForumTarget> {
+    let mut merged: Vec<ForumTarget> = Vec::new();
+    for t in targets {
+        if let Some(existing) = merged.iter_mut().find(|m| {
+            forum_number(&m.forum_id) == forum_number(&t.forum_id) && m.video_type == t.video_type
+        }) {
+            if existing.language != t.language && !existing.shared_languages.contains(&t.language) {
+                existing.shared_languages.push(t.language);
+            }
+        } else {
+            merged.push(t);
+        }
+    }
+    let rank = |v: &str| match v {
+        "tcrip" => 0,
+        "hdrip" => 1,
+        "series" => 2,
+        "dubbed" => 3,
+        _ => 4,
+    };
+    merged.sort_by_key(|t| (rank(&t.video_type), !t.shared_languages.is_empty()));
+    merged
+}
+
+/// Canonical forum identity: the numeric id before any slug, so `92` and
+/// `92-share` are the same forum.
+fn forum_number(forum_id: &str) -> &str {
+    let end = forum_id
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(forum_id.len());
+    if end == 0 { forum_id } else { &forum_id[..end] }
+}
+
+/// Forum-title abbreviations for each language (`[Tam + Tel + Hin]`).
+fn language_aliases(language: &str) -> &'static [&'static str] {
+    match language {
+        "tamil" => &["tamil", "tam"],
+        "telugu" => &["telugu", "tel"],
+        "malayalam" => &["malayalam", "mal"],
+        "kannada" => &["kannada", "kan"],
+        "hindi" => &["hindi", "hin"],
+        "english" => &["english", "eng"],
+        "bengali" => &["bengali", "ben"],
+        "marathi" => &["marathi", "mar"],
+        "punjabi" => &["punjabi", "pun"],
+        _ => &[],
+    }
+}
+
+/// True when a whole alphabetic title token is the language or its abbreviation.
+fn title_mentions_language(title: &str, language: &str) -> bool {
+    let lang = language.to_ascii_lowercase();
+    let aliases = language_aliases(&lang);
+    title
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_ascii_lowercase())
+        .any(|tok| tok == lang || aliases.contains(&tok.as_str()))
+}
+
+/// Languages whose catalogs a topic should be linked to. Shared forums link
+/// only languages named in the title (TamilMV titles list audio languages).
+fn target_languages<'a>(target: &'a ForumTarget, title: &str) -> Vec<&'a str> {
+    if target.shared_languages.is_empty() {
+        return vec![target.language.as_str()];
+    }
+    std::iter::once(&target.language)
+        .chain(target.shared_languages.iter())
+        .filter(|l| title_mentions_language(title, l))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Sorted, comma-joined languages a target may link. Stored with the seen
+/// marker so a config change (e.g. a language added to a shared forum)
+/// invalidates markers and already-seen topics get relinked.
+fn target_language_set(target: &ForumTarget) -> String {
+    let mut langs: Vec<String> = std::iter::once(&target.language)
+        .chain(target.shared_languages.iter())
+        .map(|l| l.to_ascii_lowercase())
+        .collect();
+    langs.sort();
+    langs.dedup();
+    langs.join(",")
+}
+
+/// Value stored under a topic's seen key: newest listing timestamp plus the
+/// target's language set. A topic is skipped only when both match.
+fn topic_seen_value(listing_marker: &str, target: &ForumTarget) -> String {
+    format!("{listing_marker}|{}", target_language_set(target))
 }
 
 /// Mirrors Python `CatalogParsePipeline` guards for English/dubbed edge cases.
@@ -206,6 +313,9 @@ async fn scrape_tamil_forum(
     let link_sel = Selector::parse("a[data-ipshover-target]").expect("a[data-ipshover-target]");
     let torrent_sel =
         Selector::parse("a[data-fileext='torrent']").expect("a[data-fileext='torrent']");
+    let time_sel = Selector::parse("time[datetime]").expect("time[datetime]");
+    let redis = &ctx.state.redis;
+    let mut skipped_unchanged = 0usize;
 
     let forum_targets = collect_forum_targets(catalogs);
 
@@ -223,7 +333,6 @@ async fn scrape_tamil_forum(
 
     for target in &forum_targets {
         let forum_id = &target.forum_id;
-        let catalog_id = catalog_id_for_target(&target.language, &target.video_type);
         let is_series = target.video_type == "series";
         let media_type_str = if is_series { "series" } else { "movie" };
 
@@ -275,19 +384,27 @@ async fn scrape_tamil_forum(
 
             // Parse the listing HTML in a scoped block so the non-Send
             // `Html` value is dropped before any `.await` point below.
-            let topic_links: Vec<String> = {
+            let topic_links: Vec<(String, String)> = {
                 let doc = Html::parse_document(&html);
                 doc.select(&row_sel)
                     .filter_map(|row| {
+                        // Newest timestamp in the row (start / last post) marks a change.
+                        let marker = row
+                            .select(&time_sel)
+                            .filter_map(|t| t.value().attr("datetime"))
+                            .max()
+                            .unwrap_or_default()
+                            .to_string();
                         row.select(&link_sel)
                             .next()
                             .and_then(|a| a.value().attr("href"))
                             .map(|href| {
-                                if href.starts_with("http") {
+                                let url = if href.starts_with("http") {
                                     href.to_string()
                                 } else {
                                     format!("{homepage}{href}")
-                                }
+                                };
+                                (url, marker)
                             })
                     })
                     .collect()
@@ -303,9 +420,18 @@ async fn scrape_tamil_forum(
                 topic_links.len()
             );
 
-            for topic_url in topic_links {
+            for (topic_url, marker) in topic_links {
                 if ctx.is_cancelled() {
                     return Err(JobError::Cancelled);
+                }
+                let seen_key = topic_seen_key(spider_name, &target.video_type, &topic_url);
+                let seen_value = topic_seen_value(&marker, target);
+                if !marker.is_empty() {
+                    let seen: Option<String> = redis.get(&seen_key).await.ok().flatten();
+                    if seen.as_deref() == Some(seen_value.as_str()) {
+                        skipped_unchanged += 1;
+                        continue;
+                    }
                 }
                 rate_limit::wait(&rate_limit::domain_key(homepage), 1).await;
 
@@ -378,12 +504,13 @@ async fn scrape_tamil_forum(
 
                 // Resolve or create media (PTT clean title → DB lookup → TMDB → stub).
                 let tmdb_key = ctx.state.config.tmdb_api_key.as_deref();
+                let catalog_id_strings: Vec<String> = target_languages(target, &title)
+                    .into_iter()
+                    .filter(|l| should_link_catalog(l, &target.video_type, &title))
+                    .map(|l| catalog_id_for_target(l, &target.video_type))
+                    .collect();
                 let catalog_ids: Vec<&str> =
-                    if should_link_catalog(&target.language, &target.video_type, &title) {
-                        vec![catalog_id.as_str()]
-                    } else {
-                        vec![]
-                    };
+                    catalog_id_strings.iter().map(String::as_str).collect();
                 let media_entry = media_resolve::find_or_create_media(
                     pool,
                     &ctx.state.http,
@@ -396,10 +523,13 @@ async fn scrape_tamil_forum(
                 )
                 .await;
 
+                // Catalog links are idempotent; a failed link keeps the topic retryable.
+                let mut links_ok = true;
                 let (media_id, imdb_id) = match media_entry {
                     Some(m) => {
                         if !catalog_ids.is_empty() {
-                            media_resolve::link_to_catalogs(pool, m.id, &catalog_ids).await;
+                            links_ok =
+                                media_resolve::try_link_to_catalogs(pool, m.id, &catalog_ids).await;
                         }
                         (m.id, None::<String>)
                     }
@@ -417,6 +547,9 @@ async fn scrape_tamil_forum(
                 };
 
                 // Each torrent link for this topic becomes one ScrapedStream.
+                // The topic is marked seen only if every link was downloaded,
+                // parsed and persisted; otherwise it stays retryable.
+                let mut topic_complete = links_ok;
                 for torrent_url in &torrent_links {
                     rate_limit::wait(&rate_limit::domain_key(homepage), 1).await;
                     let torrent_bytes = retry::with_retry(spider_name, || {
@@ -439,8 +572,10 @@ async fn scrape_tamil_forum(
 
                     let Some(torrent_info) = extract_torrent_info(&torrent_bytes) else {
                         debug!("{spider_name}: no info_hash for {torrent_url}");
+                        topic_complete = false;
                         continue;
                     };
+                    let info_hash = torrent_info.info_hash.clone();
 
                     let torrent_name = torrent_info.name.unwrap_or_else(|| title.clone());
                     let stream_parsed = parser::parse_title(&torrent_name);
@@ -463,7 +598,7 @@ async fn scrape_tamil_forum(
                         announce_list: vec![],
                         uploader: None,
                     };
-                    stream_convert::write_back_torrents(
+                    let stored = stream_convert::write_back_torrents(
                         pool,
                         &[stream],
                         &meta,
@@ -472,7 +607,22 @@ async fn scrape_tamil_forum(
                         None,
                     )
                     .await;
-                    all_streams.push(());
+                    if stored.contains(&info_hash) {
+                        all_streams.push(());
+                    } else {
+                        topic_complete = false;
+                    }
+                }
+                if topic_complete && !marker.is_empty() {
+                    let _ = redis
+                        .set::<(), _, _>(
+                            &seen_key,
+                            seen_value.as_str(),
+                            Some(Expiration::EX(TOPIC_SEEN_TTL_SECS)),
+                            None,
+                            false,
+                        )
+                        .await;
                 }
             }
 
@@ -486,7 +636,22 @@ async fn scrape_tamil_forum(
         }
     }
 
+    info!("{spider_name}: pass done, skipped {skipped_unchanged} unchanged topics");
     Ok(())
+}
+
+/// Topics whose listing timestamp is unchanged are skipped for this long.
+const TOPIC_SEEN_TTL_SECS: i64 = 30 * 24 * 3600;
+
+fn topic_seen_key(spider_name: &str, video_type: &str, topic_url: &str) -> String {
+    // IPS topic URLs: .../topic/<id>-<slug>/ — the numeric id is stable.
+    let id = topic_url
+        .split("/topic/")
+        .nth(1)
+        .and_then(|rest| rest.split(['-', '/']).next())
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or(topic_url);
+    format!("spider_seen:{spider_name}:{video_type}:{id}")
 }
 
 // ─── Torrent info_hash extraction ─────────────────────────────────────────────
@@ -712,7 +877,8 @@ mod tests {
 
     use super::{
         ForumTarget, IpsForumPage, catalog_id_for_target, collect_forum_targets,
-        pagination_rollback_page, parse_ips_forum_page, should_link_catalog,
+        pagination_rollback_page, parse_ips_forum_page, should_link_catalog, target_languages,
+        topic_seen_key, topic_seen_value,
     };
 
     #[test]
@@ -911,23 +1077,151 @@ mod tests {
                     forum_id: "11-web-hd".into(),
                     language: "tamil".into(),
                     video_type: "hdrip".into(),
+                    shared_languages: vec![],
                 },
                 ForumTarget {
                     forum_id: "12-hd-rips".into(),
                     language: "tamil".into(),
                     video_type: "hdrip".into(),
+                    shared_languages: vec![],
                 },
                 ForumTarget {
                     forum_id: "19-web-series".into(),
                     language: "tamil".into(),
                     video_type: "series".into(),
+                    shared_languages: vec![],
                 },
                 ForumTarget {
                     forum_id: "35-predvd".into(),
                     language: "malayalam".into(),
                     video_type: "tcrip".into(),
+                    shared_languages: vec![],
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn shared_forum_is_crawled_once_and_cam_first() {
+        let catalogs = json!({
+            "tamil": { "hdrip": ["11-web-hd", "92-share"], "tcrip": "10-cam" },
+            "telugu": { "hdrip": ["24-web-hd", "92-share"], "tcrip": "23-cam" }
+        });
+        let t = collect_forum_targets(&catalogs);
+        let ids: Vec<&str> = t.iter().map(|t| t.forum_id.as_str()).collect();
+        assert_eq!(ids.iter().filter(|i| **i == "92-share").count(), 1);
+        assert_eq!(&t[0].video_type, "tcrip");
+        assert_eq!(&t[1].video_type, "tcrip");
+        assert_eq!(*ids.last().unwrap(), "92-share");
+        let shared = t.iter().find(|t| t.forum_id == "92-share").unwrap();
+        assert_eq!(
+            target_languages(shared, "Kantara (2025) [Telugu + Tamil] 1080p"),
+            vec!["tamil", "telugu"]
+        );
+        assert!(target_languages(shared, "Some Hindi Movie 1080p").is_empty());
+        let single = t.iter().find(|t| t.forum_id == "10-cam").unwrap();
+        assert_eq!(target_languages(single, "anything"), vec!["tamil"]);
+    }
+
+    #[test]
+    fn shared_forum_under_two_video_types_keeps_both() {
+        let catalogs = json!({
+            "tamil": { "hdrip": "92-share" },
+            "telugu": { "series": "92-share", "hdrip": "92-share" }
+        });
+        let t = collect_forum_targets(&catalogs);
+        let shared: Vec<&ForumTarget> = t.iter().filter(|t| t.forum_id == "92-share").collect();
+        assert_eq!(shared.len(), 2);
+        let hdrip = shared.iter().find(|t| t.video_type == "hdrip").unwrap();
+        let series = shared.iter().find(|t| t.video_type == "series").unwrap();
+        assert_eq!(
+            target_languages(hdrip, "Kantara (2025) [Telugu + Tamil] 1080p"),
+            vec!["tamil", "telugu"]
+        );
+        assert_eq!(target_languages(series, "anything"), vec!["telugu"]);
+        let url = "https://x/index.php?/forums/topic/202521-kantara-2025/";
+        assert_ne!(
+            topic_seen_key("tamilmv", &hdrip.video_type, url),
+            topic_seen_key("tamilmv", &series.video_type, url)
+        );
+    }
+
+    #[test]
+    fn abbreviated_title_languages_match_whole_tokens() {
+        let target = ForumTarget {
+            forum_id: "92-share".into(),
+            language: "tamil".into(),
+            video_type: "hdrip".into(),
+            shared_languages: vec!["telugu".into(), "english".into(), "kannada".into()],
+        };
+        assert_eq!(
+            target_languages(&target, "Kantara (2025) [Tam + Tel + Mal + Kan] 1080p"),
+            vec!["tamil", "telugu", "kannada"]
+        );
+        assert_eq!(
+            target_languages(&target, "Avatar (2022) [ENG] 1080p"),
+            vec!["english"]
+        );
+        // No substring matches: "Hotel" is not Telugu, "Kantara" is not Kannada.
+        assert!(target_languages(&target, "Hotel Kantara 2024 1080p").is_empty());
+    }
+
+    #[test]
+    fn numeric_and_slug_forum_ids_merge() {
+        let catalogs = json!({ "tamil": { "hdrip": 92 }, "telugu": { "hdrip": "92-share" } });
+        let t = collect_forum_targets(&catalogs);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].shared_languages.len(), 1);
+    }
+
+    #[test]
+    fn same_language_same_forum_two_video_types_not_dropped() {
+        let catalogs = json!({ "tamil": { "hdrip": "92-share", "dubbed": "92-share" } });
+        let t = collect_forum_targets(&catalogs);
+        assert_eq!(t.len(), 2);
+        assert_eq!(&t[0].video_type, "hdrip");
+        assert_eq!(&t[1].video_type, "dubbed");
+    }
+
+    #[test]
+    fn topic_seen_key_uses_video_type_and_topic_id() {
+        assert_eq!(
+            topic_seen_key(
+                "tamilmv",
+                "hdrip",
+                "https://x/index.php?/forums/topic/202521-kantara-2025/"
+            ),
+            "spider_seen:tamilmv:hdrip:202521"
+        );
+    }
+
+    #[test]
+    fn topic_seen_value_changes_when_languages_change() {
+        let tamil_only = ForumTarget {
+            forum_id: "92-share".into(),
+            language: "tamil".into(),
+            video_type: "hdrip".into(),
+            shared_languages: vec![],
+        };
+        let mut with_telugu = tamil_only.clone();
+        with_telugu.shared_languages.push("Telugu".into());
+        let mut reordered = tamil_only.clone();
+        reordered.language = "telugu".into();
+        reordered.shared_languages = vec!["tamil".into()];
+
+        let ts = "2025-10-01T10:00:00Z";
+        assert_eq!(topic_seen_value(ts, &tamil_only), format!("{ts}|tamil"));
+        assert_eq!(
+            topic_seen_value(ts, &with_telugu),
+            format!("{ts}|tamil,telugu")
+        );
+        assert_ne!(
+            topic_seen_value(ts, &tamil_only),
+            topic_seen_value(ts, &with_telugu)
+        );
+        assert_eq!(
+            topic_seen_value(ts, &with_telugu),
+            topic_seen_value(ts, &reordered)
         );
     }
 
