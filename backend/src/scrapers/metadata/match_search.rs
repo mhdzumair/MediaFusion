@@ -297,19 +297,18 @@ async fn append_external_title_matches(
             strict,
         )? {
             let imdb_id = m.external_id;
-            if push_match(
-                results,
-                seen,
-                json!({
-                    "id": imdb_id,
-                    "imdb_id": imdb_id,
-                    "title": m.title,
-                    "year": m.year,
-                    "poster": m.poster_url,
-                    "type": media_type,
-                }),
-            ) && results.len() >= limit
-            {
+            let mut entry = json!({
+                "id": imdb_id,
+                "imdb_id": imdb_id,
+                "title": m.title,
+                "year": m.year,
+                "poster": m.poster_url,
+                "type": media_type,
+            });
+            tag_match(&mut entry, "external");
+            // `imdb::try_search` already checked the year. A plain ±1 check here
+            // would drop later seasons, whose year is not the series' first one.
+            if push_unique(results, seen, entry) && results.len() >= limit {
                 return Ok(());
             }
         }
