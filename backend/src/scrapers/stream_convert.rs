@@ -95,6 +95,9 @@ pub fn scraper_store_opts(
 }
 
 /// Scraper/job cold-path torrent persistence (replaces `persist::write_back`).
+///
+/// Returns the info hashes that were persisted (inserted or already linked);
+/// callers that need to know whether storage succeeded can check membership.
 pub async fn write_back_torrents(
     pool: &sqlx::PgPool,
     streams: &[ScrapedStream],
@@ -102,16 +105,13 @@ pub async fn write_back_torrents(
     media_type: &str,
     season: Option<i32>,
     episode: Option<i32>,
-) {
-    if streams.is_empty() {
-        return;
-    }
-    if meta.media_id.0 <= 0 {
-        return;
+) -> std::collections::HashSet<String> {
+    if streams.is_empty() || meta.media_id.0 <= 0 {
+        return std::collections::HashSet::new();
     }
     let opts = scraper_store_opts(meta.media_id, media_type, season, episode);
     let normalized: Vec<TorrentStoreInput> = streams.iter().map(TorrentStoreInput::from).collect();
-    crate::db::store_torrent_streams(pool, &normalized, &opts).await;
+    crate::db::store_torrent_streams(pool, &normalized, &opts).await
 }
 
 /// Scraper/job cold-path usenet persistence.
