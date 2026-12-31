@@ -34,11 +34,12 @@ use super::spider_args::parse_listing_page_args;
 
 const SOURCE: &str = "MovieRulz";
 const CATALOG: &str = "movierulz";
+/// Any recent domain works: old ones 301 to the live one, which the crawl
+/// follows at runtime (see `origin_of`).
+const DEFAULT_HOMEPAGE: &str = "https://www.5movierulz.equipment";
 
 fn load_movierulz_config(root: &serde_json::Value) -> (String, Vec<String>) {
-    // Any recent domain works: old ones 301 to the live one, which the crawl
-    // follows at runtime (see `origin_of`).
-    let default_homepage = "https://www.5movierulz.equipment".to_string();
+    let default_homepage = DEFAULT_HOMEPAGE.to_string();
 
     if let Some(cfg) = root.get("movierulz") {
         let homepage = cfg
@@ -70,9 +71,57 @@ fn load_movierulz_config(root: &serde_json::Value) -> (String, Vec<String>) {
 /// `/telugu-movie/`-style hubs 404 on the current site.
 fn default_category_urls(homepage: &str) -> Vec<String> {
     let base = homepage.trim_end_matches('/');
-    ["telugu", "tamil", "malayalam", "kannada", "bollywood", "hollywood"]
-        .iter()
-        .map(|lang| format!("{base}/category/{lang}-featured/"))
+    [
+        "telugu",
+        "tamil",
+        "malayalam",
+        "kannada",
+        "bollywood",
+        "hollywood",
+    ]
+    .iter()
+    .map(|lang| format!("{base}/category/{lang}-featured/"))
+    .collect()
+}
+
+/// Homepages to try, in order: the configured one, then the built-in default
+/// (when different) so a dead configured domain doesn't block the crawl.
+fn homepage_candidates(configured: &str) -> Vec<String> {
+    let configured = configured.trim_end_matches('/').to_string();
+    let mut out = vec![configured.clone()];
+    if configured != DEFAULT_HOMEPAGE {
+        out.push(DEFAULT_HOMEPAGE.to_string());
+    }
+    out
+}
+
+/// Category hubs to crawl: discovered hubs (else the built-in defaults) plus
+/// configured extras. Configured URLs are moved onto `homepage` only when it
+/// is a live origin; without one they are kept as configured. De-duplicated,
+/// order kept, homepage itself excluded.
+fn build_seed_urls(
+    discovered: Vec<String>,
+    configured: &[String],
+    homepage: &str,
+    live_origin: bool,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let base_seeds = if discovered.is_empty() {
+        default_category_urls(homepage)
+    } else {
+        discovered
+    };
+    base_seeds
+        .into_iter()
+        .chain(configured.iter().map(|s| {
+            if live_origin {
+                rebase_onto(s, homepage)
+            } else {
+                s.clone()
+            }
+        }))
+        .filter(|s| !is_homepage_seed(s, homepage))
+        .filter(|s| seen.insert(s.trim_end_matches('/').to_string()))
         .collect()
 }
 
@@ -237,7 +286,9 @@ async fn fetch_html(
     client: &reqwest::Client,
     trawl_url: &Option<String>,
 ) -> Option<String> {
-    fetch_page(label, url, client, trawl_url).await.map(|r| r.html)
+    fetch_page(label, url, client, trawl_url)
+        .await
+        .map(|r| r.html)
 }
 
 async fn scrape_movierulz(args: &serde_json::Value, ctx: &JobCtx) -> Result<(), JobError> {
@@ -253,14 +304,29 @@ async fn scrape_movierulz(args: &serde_json::Value, ctx: &JobCtx) -> Result<(), 
     let mut movie_urls: HashSet<String> = HashSet::new();
 
     // Fetch the homepage first: its final URL (after redirects) is the live
-    // domain, and its menu lists the current category hubs.
-    rate_limit::wait(&rate_limit::domain_key(&configured_homepage), 1).await;
-    let home = fetch_page(SOURCE, &format!("{configured_homepage}/"), client, &trawl_url).await;
-    let homepage = home
-        .as_ref()
-        .and_then(|r| origin_of(&r.final_url))
+    // domain, and its menu lists the current category hubs. Fall back to the
+    // built-in default domain if the configured one is unreachable.
+    let mut home = None;
+    let mut live_origin: Option<String> = None;
+    for candidate in homepage_candidates(&configured_homepage) {
+        if ctx.is_cancelled() {
+            return Err(JobError::Cancelled);
+        }
+        rate_limit::wait(&rate_limit::domain_key(&candidate), 1).await;
+        let Some(r) = fetch_page(SOURCE, &format!("{candidate}/"), client, &trawl_url).await else {
+            info!("{SOURCE}: homepage {candidate} unreachable");
+            continue;
+        };
+        live_origin = Some(origin_of(&r.final_url).unwrap_or(candidate));
+        home = Some(r);
+        break;
+    }
+    let homepage = live_origin
+        .clone()
         .unwrap_or_else(|| configured_homepage.clone());
-    if homepage != configured_homepage {
+    if live_origin.is_none() {
+        info!("{SOURCE}: no homepage reachable; keeping configured category URLs as-is");
+    } else if homepage != configured_homepage {
         info!("{SOURCE}: {configured_homepage} redirects to {homepage}; using the live domain");
     }
     let rate_key = rate_limit::domain_key(&homepage);
@@ -275,21 +341,16 @@ async fn scrape_movierulz(args: &serde_json::Value, ctx: &JobCtx) -> Result<(), 
         }
     }
 
-    // Seeds: discovered hubs, else the built-in defaults, plus any configured
-    // ones moved onto the live domain. De-duplicated, order kept.
-    let mut seen = HashSet::new();
-    let base_seeds = if discovered.is_empty() {
-        default_category_urls(&homepage)
-    } else {
-        discovered
-    };
-    let seed_urls: Vec<String> = base_seeds
-        .into_iter()
-        .chain(configured_seeds.iter().map(|s| rebase_onto(s, &homepage)))
-        .filter(|s| !is_homepage_seed(s, &homepage))
-        .filter(|s| seen.insert(s.trim_end_matches('/').to_string()))
-        .collect();
-    info!("{SOURCE}: crawling {} category hubs on {homepage}", seed_urls.len());
+    let seed_urls = build_seed_urls(
+        discovered,
+        &configured_seeds,
+        &homepage,
+        live_origin.is_some(),
+    );
+    info!(
+        "{SOURCE}: crawling {} category hubs on {homepage}",
+        seed_urls.len()
+    );
 
     for seed in seed_urls {
         if ctx.is_cancelled() {
@@ -434,7 +495,11 @@ mod tests {
     #[test]
     fn default_categories_are_featured_hubs() {
         let urls = default_category_urls("https://www.5movierulz.equipment");
-        assert!(urls.contains(&"https://www.5movierulz.equipment/category/telugu-featured/".to_string()));
+        assert!(
+            urls.contains(
+                &"https://www.5movierulz.equipment/category/telugu-featured/".to_string()
+            )
+        );
         assert!(urls.iter().all(|u| u.ends_with("-featured/")));
         // The old language hubs 404 on the current site.
         assert!(!urls.iter().any(|u| u.contains("telugu-movie/")));
@@ -457,7 +522,9 @@ mod tests {
         assert!(!is_movie_page_url(
             "https://www.5movierulz.day/category/telugu-movies-2025/"
         ));
-        assert!(!is_movie_page_url("https://www.5movierulz.equipment/about.html"));
+        assert!(!is_movie_page_url(
+            "https://www.5movierulz.equipment/about.html"
+        ));
     }
 
     #[test]
@@ -497,8 +564,14 @@ mod tests {
         assert!(cats.contains(&format!("{base}/tamil-featured/")));
         assert!(cats.contains(&format!("{base}/telugu-movies-2026/")));
         assert!(cats.contains(&format!("{base}/telugu-movies-2025/")));
-        assert!(!cats.iter().any(|c| c.contains("2015")), "old years skipped");
-        assert!(!cats.iter().any(|c| c.contains("adult")), "only listed languages");
+        assert!(
+            !cats.iter().any(|c| c.contains("2015")),
+            "old years skipped"
+        );
+        assert!(
+            !cats.iter().any(|c| c.contains("adult")),
+            "only listed languages"
+        );
         assert_eq!(cats.len(), 4);
     }
 
@@ -510,10 +583,65 @@ mod tests {
         }});
         let (home, extra) = load_movierulz_config(&cfg);
         assert_eq!(home, "https://www.5movierulz.kitchen");
-        assert_eq!(extra, vec!["https://www.5movierulz.day/telugu-movie/".to_string()]);
+        assert_eq!(
+            extra,
+            vec!["https://www.5movierulz.day/telugu-movie/".to_string()]
+        );
 
         let (_, none) = load_movierulz_config(&serde_json::json!({"movierulz": {}}));
-        assert!(none.is_empty(), "no configured categories means discovery only");
+        assert!(
+            none.is_empty(),
+            "no configured categories means discovery only"
+        );
+    }
+
+    #[test]
+    fn homepage_candidates_fall_back_to_default() {
+        assert_eq!(
+            homepage_candidates("https://www.5movierulz.day/"),
+            vec![
+                "https://www.5movierulz.day".to_string(),
+                DEFAULT_HOMEPAGE.to_string()
+            ]
+        );
+        assert_eq!(
+            homepage_candidates(DEFAULT_HOMEPAGE),
+            vec![DEFAULT_HOMEPAGE.to_string()]
+        );
+    }
+
+    #[test]
+    fn configured_seeds_rebased_only_with_live_origin() {
+        let configured = vec![
+            "https://www.5movierulz.equipment/category/telugu-featured/".to_string(),
+            "https://www.5movierulz.day/".to_string(),
+        ];
+        let discovered = vec!["https://www.5movierulz.new/category/tamil-featured/".to_string()];
+
+        // Live origin discovered: configured URLs move onto it.
+        let live = build_seed_urls(
+            discovered.clone(),
+            &configured,
+            "https://www.5movierulz.new",
+            true,
+        );
+        assert_eq!(
+            live,
+            vec![
+                "https://www.5movierulz.new/category/tamil-featured/".to_string(),
+                "https://www.5movierulz.new/category/telugu-featured/".to_string(),
+            ]
+        );
+
+        // No live origin: configured absolute URLs are kept unchanged.
+        let dead = build_seed_urls(vec![], &configured, "https://www.5movierulz.day", false);
+        assert!(
+            dead.contains(
+                &"https://www.5movierulz.equipment/category/telugu-featured/".to_string()
+            )
+        );
+        assert!(dead.contains(&"https://www.5movierulz.day/category/telugu-featured/".to_string()));
+        assert!(!dead.iter().any(|u| u == "https://www.5movierulz.day/"));
     }
 
     #[test]
