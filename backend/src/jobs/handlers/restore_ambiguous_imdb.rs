@@ -22,7 +22,9 @@
 //! `dry_run: true`, which only logs what it would pick. Every applied pick is
 //! recorded in `imdb_link_restore_log`; to undo one,
 //! `DELETE FROM media_external_id WHERE id = <log.link_id>` (the quarantined
-//! row stays in `ambiguous_imdb_link`).
+//! row stays in `ambiguous_imdb_link`). The log row is kept, and media with a
+//! log row are never picked again, so the undo sticks; delete the log row too
+//! to make the media eligible again.
 //!
 //! Needs `imdb_stage_basics` (and ideally `imdb_stage_ratings`) from an IMDb
 //! dataset import; staging is UNLOGGED, so re-run the import after a
@@ -244,6 +246,9 @@ impl JobHandler for RestoreAmbiguousImdbLinks {
             WHERE m.type::text IN ('MOVIE', 'SERIES')
               AND NOT EXISTS (SELECT 1 FROM media_external_id e
                               WHERE e.media_id = a.media_id AND e.provider = 'imdb')
+              -- Restored once already: an undone pick must stay undone.
+              AND NOT EXISTS (SELECT 1 FROM imdb_link_restore_log l
+                              WHERE l.media_id = a.media_id)
             ORDER BY a.media_id, a.id
             "#,
         )
