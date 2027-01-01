@@ -2272,6 +2272,13 @@ const SCHEDULER_JOBS: &[(&str, &str, &str, &str, &str)] = &[
         "Bulk import of IMDb non-commercial metadata datasets",
         "0 4 * * 0",
     ),
+    (
+        "restore_ambiguous_imdb_links",
+        "Restore Ambiguous IMDb Links",
+        "maintenance",
+        "Opt-in: gives media left without an IMDb id by migration 0046 its best-matching quarantined id (dry run by default; needs the IMDb dataset import)",
+        "0 6 * * 0",
+    ),
 ];
 
 /// Scrapy spider job IDs — use `background_tasks:run_spider:spider_name={id}` Redis key.
@@ -2946,6 +2953,9 @@ async fn dispatch_scheduler_job(
                 "pending_moderation_reminder" => ("pending_moderation_reminder", json!({})),
                 "daily_digest" => ("daily_digest", json!({})),
                 "imdb_dataset_import" => ("imdb_dataset_import", json!({})),
+                "restore_ambiguous_imdb_links" => {
+                    ("restore_ambiguous_imdb_links", json!({"dry_run": true}))
+                }
                 _ => return Err(()),
             }
         };
