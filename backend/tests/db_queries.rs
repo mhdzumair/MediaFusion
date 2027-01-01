@@ -153,11 +153,11 @@ async fn get_media_meta_null_poster_and_rating_internal_id() {
 
 // ─── get_episodes: NULL thumbnail / NULL file-link ───────────────────────────
 
-/// Episodes with no `episode_image` and no `file_media_link` must decode with
-/// `thumbnail_url = None` and `media_id = None`.
+/// Episodes with no `episode_image` and no `file_media_link` must still be
+/// returned, with `thumbnail_url = None`.
 ///
-/// Protects against: LEFT JOIN LATERAL NULL-decode on `ei.url` (column 5) and
-/// LEFT JOIN NULL on `fml.media_id` — src/db/meta.rs `get_episodes`.
+/// Protects against: LEFT JOIN LATERAL NULL-decode on `ei.url` (column 5) —
+/// src/db/meta.rs `get_episodes`.
 /// Regression for:
 ///   "episodes for media 200645: error occurred while decoding column 5: unexpected null"
 #[tokio::test]
@@ -217,11 +217,115 @@ async fn get_episodes_null_thumbnail_and_null_file_link() {
             row.thumbnail_url.is_none(),
             "thumbnail_url must be None when no episode_image row exists (column 5 NULL)"
         );
-        assert!(
-            row.media_id.is_none(),
-            "media_id must be None when no file_media_link row exists"
-        );
     }
+}
+
+/// An episode with several linked stream files must be returned once.
+///
+/// Protects against: joining `file_media_link` in `get_episodes`, which
+/// repeated each episode once per linked file (a series with many streams
+/// showed hundreds of duplicate episodes) — src/db/meta.rs `get_episodes`.
+#[tokio::test]
+async fn get_episodes_not_repeated_per_linked_file() {
+    use mediafusion_api::db::LinkSource;
+
+    let _db = common::lock_db_tests().await;
+    let pool = common::test_pool().await;
+    let media_id = insert_media(
+        pool,
+        MediaType::Series,
+        "test_db_queries::multi_file_series",
+    )
+    .await;
+
+    sqlx::query(
+        "INSERT INTO series_metadata (media_id, total_seasons, total_episodes, created_at, updated_at)
+         VALUES ($1, 1, 1, NOW(), NOW())",
+    )
+    .bind(media_id)
+    .execute(pool)
+    .await
+    .expect("series_metadata");
+
+    let season_id: i32 = sqlx::query_scalar::<_, i32>(
+        "INSERT INTO season (series_id, season_number, episode_count)
+         VALUES ((SELECT id FROM series_metadata WHERE media_id = $1), 1, 1) RETURNING id",
+    )
+    .bind(media_id)
+    .fetch_one(pool)
+    .await
+    .expect("season");
+
+    sqlx::query(
+        "INSERT INTO episode (season_id, episode_number, title, is_user_created,
+                              is_user_addition, created_at, updated_at)
+         VALUES ($1, 1, 'Episode 1', false, false, NOW(), NOW())",
+    )
+    .bind(season_id)
+    .execute(pool)
+    .await
+    .expect("episode");
+
+    // Three streams, each with a file linked to S01E01.
+    let mut stream_ids = Vec::new();
+    for n in 0..3 {
+        let stream_id: i32 = sqlx::query_scalar::<_, i32>(
+            r#"INSERT INTO stream (
+                   stream_type, name, source, is_active, is_blocked, is_public, playback_count,
+                   is_remastered, is_upscaled, is_proper, is_repack, is_extended,
+                   is_complete, is_dubbed, is_subbed, created_at
+               ) VALUES ('TORRENT', $1, 'test', true, false, true, 0,
+                         false, false, false, false, false, false, false, false, NOW())
+               RETURNING id"#,
+        )
+        .bind(format!("test_db_queries::multi_file_series stream {n}"))
+        .fetch_one(pool)
+        .await
+        .expect("stream");
+        stream_ids.push(stream_id);
+
+        let file_id: i32 = sqlx::query_scalar(
+            r#"INSERT INTO stream_file (stream_id, file_index, filename, file_type, is_archive)
+               VALUES ($1, 0, 'S01E01.mkv', 'VIDEO', false)
+               RETURNING id"#,
+        )
+        .bind(stream_id)
+        .fetch_one(pool)
+        .await
+        .expect("stream_file");
+
+        sqlx::query(
+            r#"INSERT INTO file_media_link (
+                   file_id, media_id, season_number, episode_number,
+                   is_primary, confidence, link_source, created_at
+               ) VALUES ($1, $2, 1, 1, true, 1.0, $3, NOW())"#,
+        )
+        .bind(file_id)
+        .bind(media_id)
+        .bind(LinkSource::User)
+        .execute(pool)
+        .await
+        .expect("file_media_link");
+    }
+
+    let rows = get_episodes(pool, MediaId(media_id)).await;
+
+    sqlx::query("DELETE FROM stream WHERE id = ANY($1)")
+        .bind(&stream_ids)
+        .execute(pool)
+        .await
+        .ok();
+    sqlx::query("DELETE FROM media WHERE id = $1")
+        .bind(media_id)
+        .execute(pool)
+        .await
+        .ok();
+
+    assert_eq!(
+        rows.len(),
+        1,
+        "one episode linked to three files must be returned once"
+    );
 }
 
 // ─── fetch_stream_playback_info: GROUP BY completeness ───────────────────────
