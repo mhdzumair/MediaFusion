@@ -41,7 +41,6 @@ pub struct EpisodeRow {
     pub overview: Option<String>,
     pub air_date: Option<chrono::NaiveDate>,
     pub thumbnail_url: Option<String>,
-    pub media_id: Option<MediaId>,
 }
 
 /// Resolve a Stremio meta_id to an internal media_id.
@@ -189,8 +188,9 @@ pub async fn get_cast(pool: &PgPool, media_id: MediaId) -> Vec<String> {
 }
 
 pub async fn get_episodes(pool: &PgPool, media_id: MediaId) -> Vec<EpisodeRow> {
-    // Use non-macro query_as so LEFT JOIN LATERAL (thumbnail_url) and LEFT JOIN
-    // (media_id) columns decode as nullable via the struct's Option<T> field types.
+    // Use non-macro query_as so the LEFT JOIN LATERAL thumbnail_url column decodes
+    // as nullable via the struct's Option<T> field type. No join to file_media_link
+    // here: it returned one row per linked stream file, repeating every episode.
     sqlx::query_as::<_, EpisodeRow>(
         r#"
         SELECT
@@ -199,8 +199,7 @@ pub async fn get_episodes(pool: &PgPool, media_id: MediaId) -> Vec<EpisodeRow> {
             e.title AS ep_title,
             e.overview,
             e.air_date,
-            ei.url AS thumbnail_url,
-            fml.media_id AS media_id
+            ei.url AS thumbnail_url
         FROM series_metadata sm
         JOIN season s ON s.series_id = sm.id
         JOIN episode e ON e.season_id = s.id
@@ -209,10 +208,6 @@ pub async fn get_episodes(pool: &PgPool, media_id: MediaId) -> Vec<EpisodeRow> {
             WHERE episode_id = e.id AND image_type = 'still' AND is_primary = true
             LIMIT 1
         ) ei ON true
-        LEFT JOIN file_media_link fml
-            ON fml.media_id = $1
-            AND fml.season_number = s.season_number
-            AND fml.episode_number = e.episode_number
         WHERE sm.media_id = $1
         ORDER BY s.season_number, e.episode_number
         "#,
