@@ -70,6 +70,7 @@ pub enum Tier {
     TitleTypeNearYear,
     TitleType,
     TypeYear,
+    TypeNearYear,
     TypeOnly,
 }
 
@@ -80,6 +81,7 @@ impl Tier {
             Tier::TitleTypeNearYear => "title_type_near_year",
             Tier::TitleType => "title_type",
             Tier::TypeYear => "type_year",
+            Tier::TypeNearYear => "type_near_year",
             Tier::TypeOnly => "type_only",
         }
     }
@@ -153,6 +155,7 @@ fn tier(row: &Row, c: &Candidate, allow_title_mismatch: bool) -> Option<Tier> {
         (true, Some(1)) => Tier::TitleTypeNearYear,
         (true, _) => Tier::TitleType,
         (false, Some(0)) => Tier::TypeYear,
+        (false, Some(1)) => Tier::TypeNearYear,
         (false, _) => Tier::TypeOnly,
     };
     if !allow_title_mismatch && t >= Tier::TypeYear {
@@ -462,6 +465,19 @@ mod tests {
         let (p, t) = pick(&r, &c, true).unwrap();
         assert_eq!(p.external_id, "tt21209876");
         assert_eq!(t, Tier::TypeYear);
+    }
+
+    #[test]
+    fn near_year_beats_more_votes_without_a_title_match() {
+        let r = row("Ore no Series", Some(2024), true);
+        let c = [
+            cand("tt1", "tvSeries", "Old Show", Some(1980), 500_000),
+            cand("tt2", "tvSeries", "New Show", Some(2023), 900),
+        ];
+        assert!(pick(&r, &c, false).is_none());
+        let (p, t) = pick(&r, &c, true).unwrap();
+        assert_eq!(p.external_id, "tt2");
+        assert_eq!(t, Tier::TypeNearYear);
     }
 
     #[test]

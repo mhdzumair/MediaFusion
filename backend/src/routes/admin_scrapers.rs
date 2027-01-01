@@ -2953,6 +2953,9 @@ async fn dispatch_scheduler_job(
                 "pending_moderation_reminder" => ("pending_moderation_reminder", json!({})),
                 "daily_digest" => ("daily_digest", json!({})),
                 "imdb_dataset_import" => ("imdb_dataset_import", json!({})),
+                "restore_ambiguous_imdb_links" => {
+                    ("restore_ambiguous_imdb_links", json!({"dry_run": true}))
+                }
                 _ => return Err(()),
             }
         };
